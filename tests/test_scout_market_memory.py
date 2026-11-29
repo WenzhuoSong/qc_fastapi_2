@@ -20,6 +20,46 @@ class SinceTests(unittest.TestCase):
         self.assertIsNone(mm.since(s, date(2026, 11, 4), date(2026, 11, 6)))       # nothing before the start
         self.assertIsNone(mm.since(None, date(2026, 11, 5), date(2026, 11, 6)))
 
+    def test_timestamp_index(self):
+        s = pd.Series([100.0, 90.0, 81.0], index=pd.to_datetime(["2026-11-04", "2026-11-05", "2026-11-06"]))
+        self.assertAlmostEqual(mm.since(s, date(2026, 11, 5), date(2026, 11, 6)), -0.19)
+
+
+class QueryTests(unittest.TestCase):
+    def test_themes_query_binds_a_date(self):
+        from unittest import mock
+
+        calls = []
+
+        async def fetch_all(sql, params):
+            calls.append(params)
+            return []
+
+        import asyncio
+        with mock.patch.object(mm.db, "fetch_all", fetch_all):
+            self.assertEqual(asyncio.run(mm.themes(date(2026, 11, 27), {})), [])
+        self.assertEqual(calls[0], {"c": date(2026, 10, 13)})          # a date, not date − integer in SQL
+
+    def test_timestamp_index(self):
+        s = pd.Series([100.0, 90.0, 81.0], index=pd.to_datetime(["2026-11-04", "2026-11-05", "2026-11-06"]))
+        self.assertAlmostEqual(mm.since(s, date(2026, 11, 5), date(2026, 11, 6)), -0.19)
+
+
+class QueryTests(unittest.TestCase):
+    def test_themes_query_binds_a_date(self):
+        import asyncio
+        from unittest import mock
+
+        calls = []
+
+        async def fetch_all(sql, params):
+            calls.append(params)
+            return []
+
+        with mock.patch.object(mm.db, "fetch_all", fetch_all):
+            self.assertEqual(asyncio.run(mm.themes(date(2026, 11, 27), {})), [])
+        self.assertEqual(calls[0], {"c": date(2026, 10, 13)})          # a date, not date − integer in SQL
+
 
 if __name__ == "__main__":
     unittest.main()

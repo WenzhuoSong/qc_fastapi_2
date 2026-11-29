@@ -8,7 +8,7 @@ names the theme of each driver (an existing title verbatim, or a new one).
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -40,6 +40,7 @@ def since(series: pd.Series | None, start: date, asof: date, level: bool = False
     if series is None:
         return None
     s = series.dropna()
+    s.index = [pd.Timestamp(x).date() for x in s.index]         # panel and Yahoo series may carry timestamps
     before, upto = s[s.index < start], s[s.index <= asof]
     if not len(before) or not len(upto):
         return None
@@ -67,8 +68,8 @@ async def weekly(asof: date) -> list[dict]:
 async def themes(asof: date, series: dict[str, pd.Series]) -> list[dict]:
     """Active themes and those faded within FADED_SHOWN_DAYS, newest first, with their anchors' moves since the start."""
     rows = await db.fetch_all(
-        "SELECT * FROM scout.market_themes WHERE status = 'active' OR last_seen >= CAST(:d AS DATE) - :k ORDER BY last_seen DESC, id DESC",
-        {"d": asof, "k": FADED_SHOWN_DAYS})
+        "SELECT * FROM scout.market_themes WHERE status = 'active' OR last_seen >= :c ORDER BY last_seen DESC, id DESC",
+        {"c": asof - timedelta(days=FADED_SHOWN_DAYS)})
     out = []
     for i, r in enumerate(rows, 1):
         moves = []
@@ -121,8 +122,8 @@ async def theme_lines(asof: date) -> list[str]:
     syms = sorted({a for r in rows for a in (r["anchors"] or [])})
     if not rows:
         return []
-    bars = await db.fetch_all("SELECT ticker, date, close FROM scout.bars_daily WHERE ticker = ANY(:t) AND date >= CAST(:d AS DATE) - 400",
-                              {"t": syms, "d": asof})
+    bars = await db.fetch_all("SELECT ticker, date, close FROM scout.bars_daily WHERE ticker = ANY(:t) AND date >= :c",
+                              {"t": syms, "c": asof - timedelta(days=400)})
     series: dict[str, pd.Series] = {}
     for t in syms:
         sub = {b["date"]: b["close"] for b in bars if b["ticker"] == t}
