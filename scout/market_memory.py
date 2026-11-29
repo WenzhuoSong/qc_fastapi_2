@@ -14,7 +14,7 @@ import pandas as pd
 
 from scout import db
 
-RECENT = 10
+RECENT = 5
 WEEKS = 4
 FADE_SESSIONS = 10
 FADED_SHOWN_DAYS = 45              # faded themes stay in the pack this long (calendar days), so a return is recognised
@@ -112,6 +112,23 @@ async def update(drivers: list[dict], asof: date) -> dict:
     await db.execute("UPDATE scout.market_themes SET status = 'faded', updated_at = now() WHERE status = 'active' AND last_seen < :c",
                      {"c": cutoff})
     return {"themes": list(seen)}
+
+
+async def closes_for(syms: list[str], asof: date) -> dict[str, pd.Series]:
+    """Stored closes of `syms` over the last 400 days, the markets abroad from Yahoo."""
+    from scout import global_markets as gm
+
+    bars = await db.fetch_all("SELECT ticker, date, close FROM scout.bars_daily WHERE ticker = ANY(:t) AND date >= :c",
+                              {"t": syms, "c": asof - timedelta(days=400)})
+    series: dict[str, pd.Series] = {}
+    for t in syms:
+        sub = {b["date"]: b["close"] for b in bars if b["ticker"] == t}
+        if sub:
+            series[t] = pd.Series(sub).sort_index()
+    abroad = [x for x in gm.ALL if x[0] in syms]
+    if abroad:
+        series.update(await gm.closes(asof - timedelta(days=400), tuple(abroad)))
+    return series
 
 
 async def theme_lines(asof: date) -> list[str]:

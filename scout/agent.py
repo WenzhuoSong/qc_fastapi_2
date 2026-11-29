@@ -35,7 +35,7 @@ SYSTEM_PROMPT = f"""你是 Scout，一位美股研究助理，服务于一位有
   get_fundamentals（财报、估值、预期、持股、期权）、get_events（异动及原因）、get_news、get_earnings，按问题选。
 - 问到某个方法有没有用、某条规则是否通过：get_knowledge；问到前向验证、检验结果、研究进度：get_research。问到 Scout 过去判断准不准：get_ledger。
 - 问到「今天要做什么」「有什么要处理」：get_todo（按用户自己的计划需要他处理的事）。
-- 问到今天 / 最近市场为什么涨跌、发生了什么：先用 get_market_read（收盘后的市场解读和证据），再按需补充。
+- 问到今天 / 最近市场为什么涨跌、发生了什么：先用 get_market_read（收盘后的市场解读和证据），再按需补充；问某件事的来龙去脉、现在的主线、谁之前怎么说：用 get_market_memory。
 - 问到大盘、板块轮动、哪个行业强弱：get_market_overview、get_sectors；问到 Scout 的行业观点：get_outlook。
   板块"趋势"按 get_sectors 的趋势确认状态回答，并说明周期（短期 10 日 / 中期 20 日 / 较长 63 日）：确认只说明走势不像偶然，不说会延续。
 - 问到今天 / 盘前要注意什么：get_briefs（premarket / eod / market_focus / weekly）；本周数据和财报、未来 30 天的美联储会议、选举、政策、行业和市场结构事件（含事前解读和事后复盘）：get_calendar。
@@ -505,6 +505,21 @@ async def get_market_read() -> dict:
         return {"note": "还没有市场解读，每个交易日收盘后生成"}
     return {"日期": str(rd["asof"]), "来源": "AI 解读（已校验）" if rd["source"] == "llm" else "按规则整理", "解读": rd["read"],
             "证据": {k: v for k, v in rd["pack"].items() if not k.startswith("_")}, "说明": market_read.NOTE}
+
+
+@tool("get_market_memory", "市场记忆卡：按大盘、主线、宏观话题（美联储、通胀、关税、AI 投资、中国、原油、地缘等）、板块、个股整理的"
+                           "当前最关键的事件、具名观点和待验证事项，各带日期、来源和之后相关资产的走势，以及最近 30 天的修改和理由。"
+                           "问「某件事现在怎样了」「最近市场的主线是什么」「谁之前怎么说的」时用；可按标题或代码筛选",
+      {"type": "object", "properties": {"subject": {"type": "string", "description": "卡的标题或代码里包含的字，如「关税」「NVDA」；不填 = 全部"}},
+       "required": []}, pages=("/memory",))
+async def get_market_memory(subject: str | None = None) -> dict:
+    from scout import memory_cards
+
+    ov = await memory_cards.overview(date.today())
+    cards = [c for c in ov["cards"] if not subject or subject.lower() in c["对象"].lower()]
+    edits = [x for x in ov["edits"] if not subject or subject.lower() in (x["title"] or "").lower()][:40]
+    return {"记忆卡": cards[:20], "最近修改": [{k: x[k] for k in ("asof", "title", "op", "text", "reason")} for x in edits],
+            "说明": "一条留在卡上是因为它还在影响市场；未核对的外部报道标了「未核对」；条目是事实和他人观点，不是 Scout 的预测"}
 
 
 @tool("get_sectors", "板块全景：每个行业和主题 ETF 的热度、轮动象限（领先 / 转弱 / 落后 / 改善）及上周象限、相对 SPY、"

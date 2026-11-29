@@ -291,6 +291,49 @@ async def hot_names(today: date, exclude: set[str]) -> list[str]:
     return [r["ticker"] for r in rows if r["ticker"] not in exclude and not universe.SECTOR_ETFS.get(r["ticker"])][:HOT_NAMES]
 
 
+async def review(today: date) -> list[str]:
+    """The week in facts, from Python: macro data against the forecast and the large companies that reported (both from
+    the daily market reads), the markets abroad over five sessions, what the memory cards gained or ended."""
+    from scout import global_markets as gm, memory_cards
+
+    reads = await db.fetch_all("SELECT DISTINCT ON (asof) asof, payload FROM scout.briefs WHERE kind = 'market_read' AND asof > :d "
+                               "ORDER BY asof, id DESC", {"d": today - timedelta(days=7)})
+    data, earn, seen = [], [], set()
+    for r in reads:
+        pk = (r["payload"] or {}).get("pack") or {}
+        for e in pk.get("macro_data") or []:
+            if e["事件"] not in seen:
+                seen.add(e["事件"])
+                got = not str(e["实际"]).startswith("数值未取到")
+                data.append(f"{r['asof']:%m-%d} {e['事件']} " + (f"{e['实际']}" if got else "已公布")
+                            + (f"（预期 {e['预期']}" + (f"，{e['对比预期']}" if e.get("对比预期") else "") + ("" if got else "，Scout 没取到实际值") + "）"
+                               if e.get("预期") else ""))
+        earn += [f"{x['代码']} {x['当日']}（{r['asof']:%m-%d}）" for x in pk.get("earnings") or [] if x.get("当日")]
+    out = ["宏观数据：" + ("；".join(data) if data else "本周解读里没有记录到公布的数据")]
+    if earn:
+        out.append("财报（指数里影响大的公司，财报后当天）：" + "、".join(earn[:8]))
+    abroad = await gm.closes(today - timedelta(days=20), gm.INDICES)
+    moves = []
+    for sym, name, region, _ in gm.INDICES:
+        c = abroad.get(sym)
+        c = c[c.index <= today] if c is not None else None
+        if c is not None and len(c) > 5:
+            moves.append(f"{name} {(c.iloc[-1] / c.iloc[-6] - 1) * 100:+.1f}%")
+    if moves:
+        out.append("海外 5 个交易日：" + "、".join(moves))
+    try:
+        cards = await memory_cards.week_lines(today)
+    except Exception as exc:
+        logger.warning("memory week lines failed: %s", exc)
+        cards = []
+    if cards:
+        out.append("市场记忆本周的变化：" + "；".join(cards))
+    return out
+
+
+VIEW_NEUTRAL = "中性"
+
+
 async def run(today: date | None = None, push: bool = True) -> dict:
     today = today or date.today()
     try:
@@ -312,7 +355,17 @@ async def run(today: date | None = None, push: bool = True) -> dict:
             views.append({"ticker": ticker, "name": rec["name"], "kind": "sector" if sector else "stock", "view": rec["view"]})
         else:
             failed.append(ticker)
-    report = {**market, "views": views, "failed": failed, "playbooks": await playbook_lines(today)}
+    from scout import portfolio
+
+    held = {t["ticker"] for t in await portfolio.trades(open_only=True)}
+    for v in views:
+        v["held"] = v["ticker"] in held
+    try:
+        week = await review(today)
+    except Exception as exc:
+        logger.warning("week review failed: %s", exc)
+        week = []
+    report = {**market, "review": week, "views": views, "failed": failed, "playbooks": await playbook_lines(today)}
     text = render(report)
     await db.execute("INSERT INTO scout.briefs (kind, asof, content, payload) VALUES ('weekly_view', :d, :c, CAST(:p AS JSONB))",
                      {"d": today, "c": text, "p": db.jsonb(report)})
@@ -346,7 +399,10 @@ def render(r: dict) -> str:
         return "；".join(dict.fromkeys(facts[str(i)]["label"] for i in ids if str(i) in facts))
 
     if m:
-        lines += ["", "一、市场", m["week"], "本周主导因素："]
+        lines += ["", "一、市场", m["week"]]
+        if r.get("review"):
+            lines += ["本周回顾（Python 整理）："] + [f"· {x}" for x in r["review"]]
+        lines.append("本周主导因素：")
         lines += [f"· {d['driver']}：{d['explanation']}" + (f"（{src(d['fact_ids'])}）" if d["fact_ids"] else "") for d in m["drivers"]]
         lines.append("看涨的理由：")
         lines += [f"· {a['claim']}（{src(a['fact_ids'])}）→ {a['check']}" for a in m["bull"]]
@@ -368,11 +424,17 @@ def render(r: dict) -> str:
                   f"{v['view']['summary']}" for v in sec]
     stocks = [v for v in r.get("views", []) if v["kind"] == "stock"]
     if stocks:
-        lines += ["", "三、个股（持仓、自选股里变化大的、本周报道最多的）"]
-        lines += [f"{ICON[v['view']['stance']]} {v['ticker']} {v['view']['stance']}（{v['view']['horizon']} 日，把握{v['view']['confidence']}）："
-                  f"{v['view']['summary']}" for v in stocks]
+        shown = [v for v in stocks if v.get("held") or v["view"]["stance"] != VIEW_NEUTRAL]
+        rest = [v["ticker"] for v in stocks if v not in shown]
+        lines += ["", "三、个股（你的持仓，和自选股、本周报道最多的名字里有明确倾向的）"]
+        lines += [f"{ICON[v['view']['stance']]} {v['ticker']}{'（持仓）' if v.get('held') else ''} {v['view']['stance']}"
+                  f"（{v['view']['horizon']} 日，把握{v['view']['confidence']}）：{v['view']['summary']}" for v in shown]
+        if rest:
+            lines.append(f"其余 {len(rest)} 个中性，看不出方向：{'、'.join(rest)}（详见网页「多来源观点」）")
     if r.get("playbooks"):
-        lines += ["", "四、打法简报（按各打法自己的规则机械计算，不是 Scout 的推荐）", *r["playbooks"]]
+        keep = [x for x in r["playbooks"] if x.startswith(("大盘：", "持仓："))]
+        lines += ["", "四、打法简报（按各打法自己的规则机械计算，不是 Scout 的推荐）", *keep,
+                  f"个股打法的买入名单共 {len(r['playbooks']) - len(keep)} 条，多数没通过或没做过检验，放在网页「策略筛选 → 打法」"]
     if r.get("failed"):
         lines.append(f"未生成：{'、'.join(r['failed'])}")
     lines.append("每条论点的来源、核对和白话解读见 Dashboard「多来源观点」，或问助手。")

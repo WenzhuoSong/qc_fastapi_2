@@ -584,17 +584,10 @@ async def render_weekly_short() -> str:
         lines.append("<b>【本周故事线】</b>")
         lines += [f"· {r['asof']:%m-%d} 周{wd[r['asof'].weekday()]}：{esc(r['payload']['read']['headline'])}"
                   f"（{esc(r['payload']['read']['story_status'])}）" for r in reads]
-    from scout import market_memory
-
-    try:
-        threads = await market_memory.theme_lines(today)
-    except Exception as exc:
-        logger.warning("theme lines failed: %s", exc)
-        threads = []
-    if threads:
-        lines.append("<b>【进行中的主线】</b>")
-        lines += [f"· {esc(x)}" for x in threads]
     wv = await weekly_view.latest()
+    if wv and wv.get("review") and str(wv.get("asof", "")) >= str(today - timedelta(days=3)):
+        lines.append("<b>【本周回顾】</b>")
+        lines += [f"· {esc(x)}" for x in wv["review"]]
     m = (wv or {}).get("market")
     if m and str(wv.get("asof", "")) >= str(today - timedelta(days=3)):
         lines += ["<b>【市场】</b>", esc(m["week"]),
@@ -627,7 +620,8 @@ async def render_weekly_short() -> str:
         lines.append("<b>【判断校准】</b>20 日命中率：" + esc("；".join(
             f"{ledger.KIND_ZH[r['kind']]}·{ledger.STANCE_ZH[r['stance']]} {r['hit_rate'] * 100:.0f}%（{r['n']}）"
             for r in sorted(cal, key=lambda r: -r["n"])[:4])))
-    lines.append(f"（{market_read.NOTE}；14 篇个股和板块观点、打法简报、规则记分板在网页上）")
+        lines.append(esc(ledger.calibration_note(cal)))
+    lines.append(f"（{market_read.NOTE}；个股和板块观点、打法简报、规则记分板在网页上）")
     return "\n".join(lines)
 
 
@@ -646,15 +640,12 @@ async def render_weekly_report() -> str:
             f"• {r['ticker']} {r['primary_detector']} → {telegram.STATUS_LABELS.get(r['outcome'], r['outcome'])} "
             f"{pct(r['return_pct'], 1, True)}（超额 {pct(r['excess_pct'], 1, True)}）"
         )
-    _, sector_rows = await sectors.latest("sector")
-    rotation = sectors.rotation_line(sector_rows)
-    if rotation:
-        lines.append(f"\n本周{rotation}")
     from scout import outlook
 
     ol = await outlook.latest()
-    if ol and ol["asof"] >= str(since):
-        lines.append("\n<b>行业前景</b>\n" + telegram.esc("\n".join(outlook.render_text(ol).split("\n")[1:])))
+    if ol and ol["asof"] >= str(since):               # the sectors themselves are in the market view above
+        kept = [x for x in outlook.render_text(ol).split("\n")[1:] if x.startswith(("• ", "本周没有新判断", "判断方法"))]
+        lines.append("\n<b>行业前景</b>\n" + telegram.esc("\n".join(kept)))
     cal = [r for r in await ledger.calibration(20) if r["enough"] and r["kind"] in ("insight", "insight_lens", "sector_heat")]
     if cal:
         from scout.insight import LENS_TITLES
@@ -665,7 +656,7 @@ async def render_weekly_report() -> str:
             name = LENS_TITLES.get(r["lens"], r["lens"]) if r["kind"] == "insight_lens" else ledger.KIND_ZH[r["kind"]]
             return f"{name}·{ledger.STANCE_ZH[r['stance']]} {r['hit_rate'] * 100:.0f}%（{r['n']}）"
         lines.append("\n<b>判断校准（20 日命中率）</b>\n最准：" + telegram.esc("；".join(label(r) for r in best))
-                     + "\n最弱：" + telegram.esc("；".join(label(r) for r in worst)))
+                     + "\n最弱：" + telegram.esc("；".join(label(r) for r in worst)) + "\n" + telegram.esc(ledger.calibration_note(cal)))
     from scout import todo
 
     picks = todo.stats_line(await todo.decision_stats(20))

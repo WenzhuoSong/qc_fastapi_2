@@ -104,6 +104,26 @@ def us_equity_holiday_name(day: date) -> str | None:
     return None
 
 
+def us_equity_early_close(day: date) -> str | None:
+    """NYSE 13:00 closes: the day after Thanksgiving, Christmas Eve and July 3 when they are ordinary weekdays."""
+    if not is_us_equity_trading_day(day):
+        return None
+    if day == _nth_weekday(day.year, 11, 3, 4) + timedelta(days=1):
+        return "感恩节次日"
+    if day.month == 12 and day.day == 24:
+        return "平安夜"
+    if day.month == 7 and day.day == 3 and date(day.year, 7, 4).weekday() < 5:
+        return "独立日前一天"
+    return None
+
+
+def next_us_equity_trading_day(day: date) -> date:
+    candidate = day + timedelta(days=1)
+    while not is_us_equity_trading_day(candidate):
+        candidate += timedelta(days=1)
+    return candidate
+
+
 def _us_equity_holidays_for_year(year: int) -> dict[date, str]:
     return {
         _observed(date(year, 1, 1)): "New Year's Day",

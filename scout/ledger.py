@@ -173,6 +173,23 @@ async def score_due() -> int:
 
 # ── reading back ──
 
+def calibration_note(cal: list[dict], horizon: int = 20) -> str:
+    """What the hit rates say, in one plain sentence: directional calls against a coin flip, neutral calls against
+    their band (a neutral call is right only while the excess stays inside ±NEUTRAL_BAND, which volatile stocks
+    rarely do, so a low neutral rate says more about the band than about skill)."""
+    directional = [r for r in cal if r["stance"] != 0]
+    n = sum(r["n"] for r in directional)
+    parts = []
+    if directional:
+        hits = sum(r["hit_rate"] * r["n"] for r in directional) / n
+        verdict = "高于一半，但样本里的判断多在同几周做出、彼此不独立" if hits > 0.55 else "没有超过抛硬币的一半，这些判断目前没有显示出准确度"
+        parts.append(f"看多看空合计 {n} 次，命中 {hits * 100:.0f}%：{verdict}")
+    if any(r["stance"] == 0 for r in cal):
+        parts.append(f"中性要 {horizon} 日内相对 SPY 在 ±{NEUTRAL_BAND[horizon] * 100:.0f}% 以内才算对，个股波动大时很难做到，"
+                     "中性命中率低主要反映这个口径")
+    return "说明：" + "；".join(parts) + "。" if parts else ""
+
+
 async def calibration(horizon: int = 20) -> list[dict]:
     """Hit rate and excess return by kind × lens × stance."""
     rows = await db.fetch_all(

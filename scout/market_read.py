@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 
 import pandas as pd
@@ -51,58 +51,78 @@ ACTIONS = ("建议买入", "建议卖出", "应该买", "应该卖", "可以买�
 
 class Driver(BaseModel):
     title: str = Field(description="推动因素，≤ 16 字，例如「大型科技股拖累」")
-    explanation: str = Field(description="1–2 句：它怎样推动了今天的市场，引用证据包里的数字")
+    explanation: str = Field(description="1–2 句：它怎样推动了今天的市场，引用证据包里的数字；用了外部报道就写出媒体名")
     evidence: list[str] = Field(description="引用的证据 key（证据包里每条都有 key）")
     strength: Literal["强", "中", "弱"] = Field(description="证据强度：强 = 有超出日常波动的读数、贡献占比大或数据明显偏离预期；"
                                                         "中 = 数据支持但不突出；弱 = 只有新闻标题或间接证据")
-    theme: str = Field(description="所属主线：沿用 memory.themes 里的标题（一字不改），或新起一个 ≤ 12 字的标题（如「AI 芯片抛售」「利率上行压力」）")
+    theme: str = Field(description="所属主线：和 memory.cards 里某张主线卡说的是同一件事就沿用它的标题（一字不改），否则新起一个 ≤ 12 字的标题")
+
+
+class View(BaseModel):
+    who: str = Field(description="谁说的：机构或人名（如「高盛策略师」「Charles Schwab」），只写外部报道里出现的")
+    stance: Literal["看多", "看空", "中性"] = Field(description="对美股或相关市场的倾向")
+    claim: str = Field(description="1 句：他们怎么说、理由是什么")
+    evidence: list[str] = Field(description="外部报道的 key（fact. 开头）")
+    check: Literal["一致", "部分一致", "不一致", "无法核对"] = Field(description="和 Scout 的数据对照")
+    check_note: str = Field(description="1 句：Scout 的哪些读数支持或不支持；核对不了就说缺什么")
 
 
 class Read(BaseModel):
     headline: str = Field(description="一句话：今天市场发生了什么、主要因为什么，≤ 45 字")
-    what_happened: str = Field(description="2–3 句：指数、风格、利率 / 美元 / 原油 / 波动、宽度，哪些超出日常波动")
+    what_happened: str = Field(description="2–3 句：交易日背景（半日市、节前节后、到期日等，普通交易日不提）、指数、风格、"
+                                           "利率 / 美元 / 原油 / 波动、宽度，哪些超出日常波动")
     drivers: list[Driver] = Field(description="1–4 个推动因素，按重要性排序")
-    media_vs_data: str = Field(description="1–2 句：新闻怎么解释今天，Scout 的数据是否支持；没有相关新闻就直说")
+    media_vs_data: str = Field(description="1–3 句：报道（写出媒体名）怎么解释今天、领涨领跌公司自己有什么消息，Scout 的数据是否支持；"
+                                           "没有相关报道就直说")
+    views: list[View] = Field(description="各方怎么看：0–4 条外部报道里具名的机构或人的观点，看多看空都有就都写；没有就空列表")
     story_status: Literal["延续", "被推翻", "新出现", "无前一天"] = Field(description="和昨天的市场解读相比")
     story: str = Field(description="1 句：昨天的主要解释今天是延续、被推翻，还是出现了新的故事；为什么")
-    history: str = Field(description="1–2 句：把今天放进最近几周看——属于哪条主线、是第几天、开始以来相关资产涨跌多少、是加强、减弱、"
-                                     "淡出后再次出现，还是新主线；只引用 memory 里的事实")
+    yesterday_check: str = Field(description="1 句：昨天写的「什么会说明解释不对」今天出现了没有，引用数据；没有昨天的解读就写「无」")
+    history: str = Field(description="1–3 句：放进记忆里看——今天和 memory.cards 里哪些事件、观点、待验证事项有关，"
+                                     "那件事从什么时候开始、到现在相关资产走了多少，是加强、减弱、结束还是新出现；只引用 memory 里的事实")
     for_you: str = Field(description="1–2 句：对用户的持仓意味着什么（β、所在板块、今天的盈亏），以及计划现在要求什么")
     mood: str = Field(description="1–2 句：市场情绪和仓位处在历史的什么位置（只引用 sentiment 的读数），不据此推断后市")
-    would_change: str = Field(description="1 句：什么样的数据出现，会说明今天的解释不对")
+    would_change: str = Field(description="1 句：什么样的数据出现，会说明今天的解释不对（明天会拿来核对，要写成看得见的读数）")
 
 
-PROMPT = """你是一位美股策略分析师，收盘后给一位个人投资者写今天的市场解读。证据包全部由 Python 计算：
+PROMPT = """你是一位美股策略分析师，收盘后给一位个人投资者写今天的市场解读。证据包里的读数全部由 Python 计算，外部报道标明了来源：
+- session：交易日背景（半日市、休市前后、期权到期、月末）和当天的重要日程；
 - moves：指数、风格、利率、美元、原油、黄金、比特币、信用、VIX 的当日 / 5 日 / 20 日变化，「日常波动倍数」= 当日变化除以过去 63 日的日波动，
   abs ≥ 2 标为「超出日常波动」；key 以 global. 开头的是同一天的海外市场：亚洲在美股开盘前已收盘（可能是美股当天波动的源头），
   欧洲和美股上午重叠；还有美元兑日元、美元兑人民币、铜；
 - breadth：上涨股票比例、站上 50 日线比例；contributions：按估算市值权重，个股对标普 500 当日涨跌的贡献（百分点）和占比；
 - sectors：当日领先和落后的行业，近 20 日相对 SPY，趋势确认变化；macro_data：今天公布的宏观数据实际值和预期；
 - odds：预测市场对宏观话题的概率和变化（市场价格，不是事实）；earnings：刚公布财报的大公司和股价反应；
-- news：市场新闻标题（未经核实），causes：大涨大跌日联网核实过的原因；holdings：用户的持仓（每只的当日涨跌、当日盈亏、占持仓市值，hold.total 是合计）；filter：大盘过滤；
+- news：今天这个交易时段的市场新闻标题（未经核实）；company_news：今天拉动 / 拖累指数最多的公司自己的新闻；
+- web：今天联网检索到的外部报道（今天涨跌的原因、异常读数的原因、具名机构的观点），每条有媒体、日期和核实状态：
+  「已核对」= Scout 打开来源找到了原文，可以引用其中的数字；「未核对」= 来源打不开，只能写「有报道称」，数字已隐去；
+- causes：大涨大跌日联网核实过的原因；holdings：用户的持仓（每只的当日涨跌、当日盈亏、占持仓市值，hold.total 是合计）；filter：大盘过滤；
 - sentiment：情绪与仓位读数（看跌 / 看涨比、AAII 散户调查、VIX 及期限结构、新高新低、站上 50 日线比例），每项有历史位置和读数
   （偏恐慌 / 偏乐观 / 正常范围）；Scout 检验过这类读数对下周涨跌没有预测力，只用来描述情绪；
-- yesterday：昨天的市场解读（没有就是 null）；
-- memory：近期日记 recent（最近 10 个交易日的标题和推动因素）、主线 themes（每条主线的开始日期、作为推动因素的天数、
-  状态、开始以来锚定资产的涨跌、最近几次的说法）、周度回顾 weeks（最近 4 周的市场概述）。
+- yesterday：昨天的市场解读（标题、推动因素、昨天写的「什么会说明解释不对」；没有就是 null）；
+- memory：市场记忆。cards 是按对象（大盘、主线、宏观话题、板块、个股）整理的记忆卡，每张有「现状」和最关键的几条：事件、观点、
+  待验证事项，各有日期、来源和「之后」相关资产走了多少；一条留在卡上是因为它还在起作用，不是因为它新；
+  recent 是最近几天解读的要点；weeks 是最近 4 周的周度概述。
 
 工作方法：
-1. 先描述今天真正异常的是什么（看日常波动倍数），普通的波动不要说成大事。
-2. 找推动因素：贡献集中在哪几家公司？风格（大小盘、成长价值、等权市值）怎么分化？利率、美元、原油、波动同时怎么动？有没有宏观数据或财报？
-   海外是否先动了（亚洲收盘、日元、人民币、铜）？只有海外读数异常且方向一致时，才把它写成源头。
-   把能互相印证的读数放在同一个推动因素里。每个因素标证据强度，引用 key。
-3. 对照新闻：新闻标题的说法有没有数据支持；只有标题、没有数据支持的，强度最多为「弱」，并写明「据报道」。
-4. 和昨天的解读对照：昨天的主要解释今天是延续还是被推翻。
-5. 对用户：持仓今天合计盈亏多少、哪几只贡献最大、跟大盘的关系（β），计划要求什么（没有要做的就说照计划持有）。
-6. 历史：每个推动因素归到一条主线——和 memory.themes 里某条说的是同一件事就沿用它的标题（一字不改），否则新起一个；
-   在 history 里说今天在这些主线里的位置（第几天、开始以来涨跌、加强还是减弱、是否淡出后再现）。只用 memory 里的事实，不要回忆证据包以外的历史。
-7. 情绪：用 sentiment 的读数说现在大家是紧张还是乐观、极端与否；读数之间矛盾就直说。不要写「恐慌往往意味着见底」之类的推断。
+1. 先说交易日背景（不是普通交易日才说），再描述今天真正异常的是什么（看日常波动倍数），普通的波动不要说成大事。
+2. 找推动因素：贡献集中在哪几家公司？这些公司自己有什么消息？风格（大小盘、成长价值、等权市值）怎么分化？利率、美元、原油、波动同时怎么动？
+   有没有宏观数据或财报？海外是否先动了（亚洲收盘、日元、人民币、铜）？只有海外读数异常且方向一致时，才把它写成源头。
+   把能互相印证的读数和报道放在同一个推动因素里。每个因素标证据强度，引用 key。
+3. 对照报道：优先用 web 和 company_news 说明原因并写出媒体名；报道的说法有没有数据支持；只有报道、没有数据支持的，强度最多为「弱」。
+   未核对的报道写「有报道称」。
+4. 各方怎么看：从 web 里挑具名机构或人的观点，看多看空都有就都写，每条和 Scout 的数据对照；不要把媒体自己的叙述当成机构观点。
+5. 和昨天对照：昨天的主要解释今天是延续还是被推翻；昨天写的反证条件今天出现了没有。
+6. 记忆：每个推动因素归到一条主线（沿用 memory.cards 里主线卡的标题，或新起一个）；在 history 里把今天和记忆卡里的事件、观点、
+   待验证事项联系起来——哪件旧事今天又起作用了、哪个观点之后的走势如何、哪个待验证事项今天有了结果。只用 memory 里的事实，不要回忆证据包以外的历史。
+7. 对用户：持仓今天合计盈亏多少、哪几只贡献最大、跟大盘的关系（β），计划要求什么（没有要做的就说照计划持有）。
+8. 情绪：用 sentiment 的读数说现在大家是紧张还是乐观、极端与否；读数之间矛盾就直说。不要写「恐慌往往意味着见底」之类的推断。
 
 硬性规则：
 - 数字只能原样引用证据包里的数值，不要自己计算；涨跌数字自带正负号，不要写「跌幅为 -1.2%」。
-- evidence 只能填证据包里出现的 key。
+- evidence 只能填证据包里出现的 key；views 的 evidence 只能是 fact. 开头的 key。
 - 正文用中文说法，不写证据包的字段名或 key（memory、holdings、move.SPY 之类）；key 只放在 evidence 里。
-- 这是事后解释，不是预测：不写「将 / 会 / 有望」上涨下跌、延续、见底见顶；不给买卖建议。
+- 这是事后解释，不是预测：不写「将 / 会 / 有望」上涨下跌、延续、见底见顶；不给买卖建议；转述机构观点时写「某某认为」。
 - 解释不了就说解释不了，不要编故事；中文、专业、简洁。"""
 
 
@@ -184,7 +204,163 @@ async def caps(asof: date, closes: pd.Series) -> pd.Series:
     return pd.Series(out, dtype=float)
 
 
-async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfilter: dict | None) -> dict:
+# ── news and the session ──
+
+NEWS_MAX = 8
+MOVERS_NEWS = 3                    # largest contributors each way whose own news is shown
+MOVER_ITEMS = 2
+MARKET_NEWS = re.compile(
+    r"stock|share|market|wall street|s&p|nasdaq|dow|index|equit|investor|trader|fed\b|federal reserve|powell|rate|yield|treasur|bond|"
+    r"inflation|cpi|pce|payroll|jobs|unemploy|gdp|econom|recession|tariff|trade war|dollar|yen|yuan|currenc|oil|crude|opec|gold|"
+    r"earnings|guidance|profit|revenue|chip|semiconductor|\bai\b|nvidia|apple|microsoft|amazon|alphabet|meta|tesla|china|beijing|"
+    r"rally|selloff|sell-off|slump|surge|tumble|futures|volatil|vix|credit|bank|ipo|merger|acquisition|buyback|"
+    r"ftse|nikkei|hang seng|stoxx|dax|europe|japan|iran|israel|ukraine|russia|sanction|\bwar\b|ceasefire|blockade|opec", re.I)
+FLUFF = re.compile(r"^(where|should|is|are|can|will|why|how|what)\b|means for (shareholders|investors)|\bbetter buy\b|\bin \d+ years\b", re.I)
+
+
+def session_window(asof: date) -> tuple[datetime, datetime]:
+    """From the previous session's close to two hours after today's (UTC; 21:00 UTC is 16:00 New York in winter,
+    17:00 in summer, close enough for news selection)."""
+    from scout.market_calendar import previous_us_equity_trading_day
+
+    prev = previous_us_equity_trading_day(asof)
+    return (datetime.combine(prev, time(21, 0), timezone.utc), datetime.combine(asof, time(23, 0), timezone.utc))
+
+
+def _in_window(published: str | None, window: tuple[datetime, datetime]) -> bool:
+    if not published:
+        return False
+    try:
+        t = datetime.strptime(published, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return window[0] <= t <= window[1]
+
+
+async def day_news(asof: date) -> list[dict]:
+    """Market headlines of this session only, and only those about markets or the economy (the macro cache also carries
+    general world news: a migrant boat, a hacking story)."""
+    from scout import sector_news
+
+    window = session_window(asof)
+    items = (await sector_news.macro_headlines(60)) + (await sector_news.market_wraps(window[1].timestamp(), limit=10))
+    out, seen = [], set()
+    for n in items:
+        h = (n.get("headline") or "").strip()
+        if not h or h.lower() in seen or not _in_window(n.get("published"), window) or not MARKET_NEWS.search(h):
+            continue
+        seen.add(h.lower())
+        out.append({"key": f"news.{len(out) + 1}", "标题": h, "来源": n.get("source"), "时间": n.get("published")})
+        if len(out) >= NEWS_MAX:
+            break
+    return out
+
+
+async def movers_news(asof: date, contrib: dict | None) -> list[dict]:
+    """The session's own news of the stocks that moved the index most (the summariser's direct, relevant items)."""
+    if not contrib:
+        return []
+    movers = [x["代码"] for x in contrib["拉动最多"][:MOVERS_NEWS] + contrib["拖累最多"][:MOVERS_NEWS]]
+    window = session_window(asof)
+    rows = await db.fetch_all(
+        "SELECT DISTINCT ON (ticker, url) ticker, url, headline, source, llm_summary, sentiment, is_hard_event, credibility, datetime_utc "
+        "FROM public.ticker_news_library WHERE ticker = ANY(:t) AND relevance = 'direct' AND datetime_utc BETWEEN :a AND :b "
+        "ORDER BY ticker, url, datetime_utc DESC",
+        {"t": movers, "a": int(window[0].timestamp()), "b": int(window[1].timestamp())})
+    out = []
+    for t in movers:
+        mine = sorted((r for r in rows if r["ticker"] == t and not FLUFF.search(r["headline"] or "")), key=lambda r: (bool(r["is_hard_event"]), r["credibility"] or 0, r["datetime_utc"]),
+                      reverse=True)[:MOVER_ITEMS]
+        for i, r in enumerate(mine, 1):
+            out.append({"key": f"cnews.{t}.{i}", "代码": t, "标题": r["headline"][:200], "摘要": (r["llm_summary"] or "")[:240] or None,
+                        "来源": r["source"], "倾向": r["sentiment"], "硬消息": bool(r["is_hard_event"]),
+                        "时间": datetime.fromtimestamp(r["datetime_utc"], timezone.utc).strftime("%Y-%m-%d %H:%M")})
+    return out
+
+
+async def session_context(asof: date) -> dict:
+    """What kind of session this was: a half day, around a holiday, an expiry, a month end, the day's scheduled events."""
+    from scout import event_calendar
+    from scout.market_calendar import (next_us_equity_trading_day, previous_us_equity_trading_day, us_equity_early_close,
+                                       us_equity_holiday_name)
+
+    notes = []
+    if early := us_equity_early_close(asof):
+        notes.append(f"{early}，美东 13:00 提前收盘（半日市），成交通常清淡，涨跌的分量要打折看")
+    prev, nxt = previous_us_equity_trading_day(asof), next_us_equity_trading_day(asof)
+    gap = [d for d in (prev + timedelta(days=i) for i in range(1, (asof - prev).days)) if us_equity_holiday_name(d)]
+    if gap:
+        notes.append(f"休市（{us_equity_holiday_name(gap[0])}）后的第一个交易日")
+    ahead = [d for d in (asof + timedelta(days=i) for i in range(1, (nxt - asof).days)) if us_equity_holiday_name(d)]
+    if ahead:
+        notes.append(f"下一天休市（{us_equity_holiday_name(ahead[0])}）前的最后一个交易日")
+    third_friday = date(asof.year, asof.month, 15) + timedelta(days=(4 - date(asof.year, asof.month, 15).weekday()) % 7)
+    if asof == third_friday or (not is_trading(third_friday) and asof == previous_us_equity_trading_day(third_friday)):
+        notes.append("季度四巫日（股指期货、期权同时到期）" if asof.month in (3, 6, 9, 12) else "月度期权到期日")
+    if nxt.month != asof.month:
+        notes.append(("季末" if asof.month in (3, 6, 9, 12) else "月末") + "最后一个交易日（月末调仓；大盘过滤看的就是月末收盘）")
+    elif prev.month != asof.month:
+        notes.append("本月第一个交易日")
+    events = [{"事件": e["title"], "类别": e["category"], "时间（美东）": e["time_et"]}
+              for e in await event_calendar.load(asof, asof) if e["importance"] == "高" and e["kind"] != "holiday"]
+    return {"key": "session", "日期": asof.isoformat(), "星期": "一二三四五六日"[asof.weekday()], "背景": notes or ["普通交易日"],
+            "当天的重要日程": events}
+
+
+def is_trading(d: date) -> bool:
+    from scout.market_calendar import is_us_equity_trading_day
+
+    return is_us_equity_trading_day(d)
+
+
+WEB_DAYS = 3                        # reports older than this are not about today
+WEB_MAX = 14
+OPINION_TYPES = ("市场观点", "分析师评级")
+
+
+def web_prompt(asof: date, moves: list[dict], contrib: dict | None, data: list[dict] | None = None) -> str:
+    by = {m["key"]: m for m in moves}
+    idx = ", ".join(f"{by[k]['名称']} {by[k]['当日']}" for k in ("move.SPY", "move.QQQ", "move.RSP", "move.IWM") if k in by)
+    odd = [m for m in moves if m.get("超出日常波动") and m["key"] not in ("move.SPY", "move.QQQ")][:3]
+    movers = [f"{x['代码']} {x['当日']}" for x in (contrib or {}).get("拉动最多", [])[:3] + (contrib or {}).get("拖累最多", [])[:3]]
+    lines = [f"Today is {asof} (US Eastern). US stock market today: {idx}.",
+             "Answer from reports published today or yesterday, and say who reported each point:",
+             "- What were the main reported reasons for today's move in the US stock market?"]
+    if odd:
+        lines.append("- Why did these unusual moves happen today: " + "; ".join(f"{m['名称']} {m['当日']}" for m in odd) + "?")
+    if movers:
+        lines.append("- What news moved these stocks today: " + ", ".join(movers) + "?")
+    missing = [e["事件"] for e in data or [] if str(e.get("实际", "")).startswith("数值未取到")]
+    if missing:
+        lines.append("- What were the actual figures, versus the forecasts, of today's US data releases: " + "; ".join(missing) + "?")
+    lines.append("- What are named strategists, banks or fund managers saying about the US stock market outlook right now? "
+                 "Give both bullish and bearish views, each with who said it and their reason.")
+    return "\n".join(lines)
+
+
+async def web_facts(asof: date, moves: list[dict], contrib: dict | None, data: list[dict] | None = None) -> list[dict]:
+    """One web search a day through the facts store: today's causes, the unusual readings' causes, the movers' news,
+    named views. Verified facts in full, unreachable ones as 有报道称 with their numbers masked, mismatches never."""
+    from scout import external_facts
+
+    subjects = ["MACRO"] + [x["代码"] for x in (contrib or {}).get("拉动最多", [])[:3] + (contrib or {}).get("拖累最多", [])[:3]]
+    found = await external_facts.collect(web_prompt(asof, moves, contrib, data), subjects, "market_read_web", today=asof)
+    out = []
+    for f in found["facts"]:
+        if f["status"] not in ("verified", "unreachable"):
+            continue
+        if f.get("published") and f["published"] < asof - timedelta(days=WEB_DAYS):
+            continue
+        ok = f["status"] == "verified"
+        out.append({"key": f"fact.{f['id']}", "对象": f["subject"], "类型": f["fact_type"],
+                    "内容": f["claim"] if ok else external_facts._DIGITS.sub("…", f["claim"]),
+                    **({"原文": f["quote"]} if ok else {}), "媒体": f["outlet"] or f["url"], "日期": str(f["published"] or ""),
+                    "核实": "已核对" if ok else "未核对（有报道称）"})
+    out.sort(key=lambda x: x["核实"] != "已核对")
+    return out[:WEB_MAX]
+
+
+async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfilter: dict | None, search: bool = True) -> dict:
     from scout import market_filter, prediction, sector_news, sector_trend
     from scout.data.yahoo import YahooProvider
 
@@ -243,9 +419,10 @@ async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfi
                "趋势确认变化": changes[:6]}
 
     pre = await db.fetch_one("SELECT payload FROM scout.briefs WHERE kind = 'premarket' AND asof = :d ORDER BY id DESC LIMIT 1", {"d": asof})
-    econ = [e for e in (((pre or {}).get("payload") or {}).get("pack") or {}).get("economic_today", []) if e.get("实际")]
-    macro_data = [{"key": f"macro.{i + 1}", "事件": e["事件"], "实际": e["实际"], "预期": e.get("预期"), "对比预期": e.get("对比预期"),
-                   "前值": e.get("前值")} for i, e in enumerate(econ)]
+    econ = [e for e in (((pre or {}).get("payload") or {}).get("pack") or {}).get("economic_today", [])
+            if e.get("实际") or e.get("日期") == asof.isoformat() and e.get("重要性") == "高"]
+    macro_data = [{"key": f"macro.{i + 1}", "事件": e["事件"], "实际": e.get("实际") or "数值未取到（看外部报道）", "预期": e.get("预期"),
+                   "对比预期": e.get("对比预期"), "前值": e.get("前值")} for i, e in enumerate(econ)]
     surprises = [x["key"] for x in macro_data if x.get("对比预期") in ("高于预期", "低于预期")]
 
     odds = []
@@ -270,8 +447,8 @@ async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfi
         earn = [{"key": f"earn.{r['ticker']}", "代码": r["ticker"], "当日": _pct(float(rets.get(r["ticker"])))} for r in rows
                 if r["ticker"] in big and pd.notna(rets.get(r["ticker"]))]
 
-    news = [{"key": f"news.{i + 1}", "标题": n["headline"], "来源": n.get("source"), "时间": n.get("published")}
-            for i, n in enumerate((await sector_news.macro_headlines(6)) + (await sector_news.market_wraps(limit=4))) if n.get("headline")]
+    news = await day_news(asof)
+    company_news = await movers_news(asof, contrib)
     md = (g or {}).get("market_day") or {}
     causes = [{"key": f"cause.{i + 1}", **c} for i, c in enumerate(md.get("cause") or [])]
 
@@ -308,8 +485,7 @@ async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfi
     series.update({sym: bars["close"] for sym, bars in live.items() if bars is not None and len(bars)})
     series.update(abroad)
     memory = {}
-    for part, get in (("recent", lambda: market_memory.recent(asof)), ("themes", lambda: market_memory.themes(asof, series)),
-                      ("weeks", lambda: market_memory.weekly(asof))):
+    for part, get in (("recent", lambda: market_memory.recent(asof)), ("weeks", lambda: market_memory.weekly(asof))):
         try:                           # each layer on its own: the read goes on without the ones that fail
             memory[part] = await get()
         except Exception as exc:
@@ -328,14 +504,32 @@ async def build_pack(p, asof: date, sector_rows: list[dict], g: dict | None, mfi
                               {"d": asof})
     yesterday = None
     if prev and (r := (prev["payload"] or {}).get("read")):
-        yesterday = {"日期": str(prev["asof"]), "标题": r["headline"], "推动因素": [d["title"] for d in r["drivers"]]}
+        yesterday = {"日期": str(prev["asof"]), "标题": r["headline"], "推动因素": [d["title"] for d in r["drivers"]],
+                     "当时说什么会说明解释不对": r.get("would_change")}
 
-    return {"data_date": asof.isoformat(), "moves": moves, "breadth": breadth, "contributions": contrib and
+    web = []
+    if search:
+        try:
+            web = await web_facts(asof, moves, contrib, macro_data)
+        except Exception as exc:
+            logger.warning("market read web search failed: %s", exc)
+
+    pack = {"data_date": asof.isoformat(), "moves": moves, "breadth": breadth, "contributions": contrib and
             {k: v for k, v in contrib.items() if not k.startswith("_")}, "sectors": sectors, "macro_data": macro_data, "odds": odds,
-            "earnings": earn, "news": news, "causes": causes, "holdings": holdings, "sentiment": mood, "memory": memory,
+            "earnings": earn, "news": news, "company_news": company_news, "web": web, "causes": causes, "session": await session_context(asof), "holdings": holdings, "sentiment": mood, "memory": memory,
             "filter": {"key": "filter", "大盘过滤": market_filter.text(mfilter)} if mfilter else None, "yesterday": yesterday,
             "_strong": sorted(set(unusual) | set(surprises) | ({"contrib"} if contrib and contrib["_strong"] else set())
                               | ({"contrib"} if contrib and (contrib["_top10_share"] or 0) >= 0.5 else set()))}
+    from scout import memory_cards
+
+    try:                               # cards are called up by today's evidence, so after the news and the search
+        memory["cards"] = await memory_cards.cards_for(asof, pack, series)
+    except Exception as exc:
+        logger.warning("memory cards failed: %s", exc)
+        memory["cards"] = []
+    pack["memory"] = {"cards": memory.pop("cards"), **memory}
+    pack["_series"] = series
+    return pack
 
 
 def keys(pack: dict) -> set[str]:
@@ -365,8 +559,8 @@ def internal_names(pack: dict) -> set[str]:
 
 def validate(r: Read, pack: dict) -> list[str]:
     issues = []
-    texts = [r.headline, r.what_happened, r.media_vs_data, r.story, r.for_you, r.would_change, r.mood, r.history] + \
-            [d.title + "。" + d.explanation for d in r.drivers]
+    texts = [r.headline, r.what_happened, r.media_vs_data, r.story, r.yesterday_check, r.for_you, r.would_change, r.mood, r.history] + \
+            [d.title + "。" + d.explanation for d in r.drivers] + [v.who + "：" + v.claim + "。" + v.check_note for v in r.views]
     body = "\n".join(texts)
     allowed = allowed_numbers({k: v for k, v in pack.items() if not k.startswith("_")})
     bad = unsupported_numbers(body, allowed)
@@ -384,6 +578,16 @@ def validate(r: Read, pack: dict) -> list[str]:
             issues.append(f"「{d.title}」没有引用证据")
         if not d.theme.strip() or len(d.theme.strip()) > 16:
             issues.append(f"「{d.title}」的主线标题要有，且不超过 16 字")
+    facts = {x["key"]: x for x in pack.get("web") or []}
+    for v in r.views:
+        if not v.evidence or any(k not in facts for k in v.evidence):
+            issues.append(f"「{v.who}」的观点要引用外部报道的 key（fact. 开头）：{'、'.join(v.evidence) or '没有引用'}")
+    if len(r.views) > 4:
+        issues.append("各方观点最多 4 条")
+    if not r.views and any(x["类型"] in OPINION_TYPES for x in facts.values()):
+        issues.append("外部报道里有机构或分析师的观点，views 不能为空")
+    if pack.get("yesterday") is None and r.yesterday_check.strip() != "无":
+        issues.append("没有昨天的解读，yesterday_check 应为「无」")
     if not 1 <= len(r.drivers) <= 4:
         issues.append("推动因素要 1–4 个")
     for w in FORECAST + ACTIONS:
@@ -415,7 +619,8 @@ def fallback(pack: dict) -> Read:
     return Read(headline=f"标普 500 当日 {spy.get('当日', '—')}" + ("，有读数超出日常波动" if odd else "，在日常波动之内"),
                 what_happened="、".join(f"{m['名称']} {m['当日']}" for m in pack["moves"][:4]),
                 drivers=drivers[:4], media_vs_data="（AI 解读未通过校验，没有对照新闻）",
-                story_status="无前一天" if pack.get("yesterday") is None else "新出现", story="（按规则整理，没有对照昨天）",
+                views=[], story_status="无前一天" if pack.get("yesterday") is None else "新出现", story="（按规则整理，没有对照昨天）",
+                yesterday_check="无" if pack.get("yesterday") is None else "（按规则整理，没有核对）",
                 for_you="持仓照计划管理", would_change="—", history="（按规则整理，没有对照历史）",
                 mood="；".join(f"{x['名称']} {x['数值']}，{x['读数']}" for x in pack.get("sentiment") or []) or "没有情绪读数")
 
@@ -452,15 +657,18 @@ async def write(pack: dict) -> tuple[Read, str, list]:
 async def generate(p, asof: date, sector_rows: list[dict], g: dict | None, mfilter: dict | None) -> dict:
     pack = await build_pack(p, asof, sector_rows, g, mfilter)
     read, source, tries = await write(pack)
+    series = pack.pop("_series", {})
     rec = {"source": source, "read": read.model_dump(), "pack": pack, "validation": tries}
     if source == "llm":                # the rule-based read names no themes
-        from scout import market_memory
+        from scout import memory_cards
 
         try:
-            rec["themes"] = await market_memory.update([d.model_dump() for d in read.drivers], asof)
+            rec["memory"] = await memory_cards.update(rec["read"], pack, series, asof)
         except Exception as exc:
-            logger.warning("market themes update failed: %s", exc)
-    content = render_text(read, asof, source)
+            logger.warning("memory cards update failed: %s", exc)
+            rec["memory"] = {"failed": f"{type(exc).__name__}: {exc}"[:300]}
+    rec["view_sources"] = view_sources(read, pack)
+    content = render_text(read, asof, source, pack)
     await db.execute("INSERT INTO scout.briefs (kind, asof, content, payload) VALUES ('market_read', :d, :c, CAST(:p AS JSONB))",
                      {"d": asof, "c": content, "p": db.jsonb(rec)})
     return {**rec, "content": content}
@@ -473,15 +681,35 @@ async def latest() -> dict | None:
 
 # ── text ──
 
-NOTE = "事后解释，不是预测；数字由 Python 计算，新闻标题未经核实"
+NOTE = "事后解释，不是预测；数字由 Python 计算，新闻标题和未核对的报道未经核实，机构观点是他们的看法"
 
 
-def render_text(r: Read, asof: date, source: str) -> str:
+def view_sources(r: Read, pack: dict) -> list[str]:
+    """Each view's outlet, date and verification, from the facts it cites (Python, not the model)."""
+    facts = {x["key"]: x for x in pack.get("web") or []}
+    out = []
+    for v in r.views:
+        f = next((facts[k] for k in v.evidence if k in facts), None)
+        out.append(f"{f['媒体']} {f['日期']}".strip() + ("" if f["核实"] == "已核对" else "，未核对") if f else "")
+    return out
+
+
+def view_line(v: dict, source: str) -> str:
+    return f"· {v['stance']}｜{v['who']}" + (f"（{source}）" if source else "") + f"：{v['claim']} → {v['check']}：{v['check_note']}"
+
+
+def render_text(r: Read, asof: date, source: str, pack: dict | None = None) -> str:
     lines = [f"【市场解读 · {asof}】{r.headline}", r.what_happened, "主要推动："]
     lines += [f"· {d.title}（证据{d.strength}，主线：{d.theme}）：{d.explanation}" for d in r.drivers]
-    lines.append(f"放进最近几周看：{r.history}")
-    lines += [f"新闻与数据：{r.media_vs_data}", f"故事线（{r.story_status}）：{r.story}", f"对你：{r.for_you}",
-              f"情绪：{r.mood}", f"什么会说明这个解释不对：{r.would_change}", f"（{NOTE}" + ("；AI 解读未通过校验，按规则整理" if source != "llm" else "") + "）"]
+    lines.append(f"新闻与数据：{r.media_vs_data}")
+    if r.views:
+        lines.append("各方怎么看：")
+        lines += [view_line(v.model_dump(), src) for v, src in zip(r.views, view_sources(r, pack or {}))]
+    lines += [f"放进记忆里看：{r.history}", f"故事线（{r.story_status}）：{r.story}"]
+    if r.yesterday_check.strip() != "无":
+        lines.append(f"昨天的反证条件：{r.yesterday_check}")
+    lines += [f"对你：{r.for_you}", f"情绪：{r.mood}", f"什么会说明这个解释不对：{r.would_change}",
+              f"（{NOTE}" + ("；AI 解读未通过校验，按规则整理" if source != "llm" else "") + "）"]
     return "\n".join(lines)
 
 
@@ -494,6 +722,9 @@ def short_lines(rec: dict | None) -> list[str]:
     r = rec["read"]
     lines = ["<b>【市场解读】</b>" + esc(r["headline"])]
     lines += [f"• {esc(d['title'])}（证据{d['strength']}）：{esc(d['explanation'])}" for d in r["drivers"][:3]]
+    views = r.get("views") or []
+    if views:
+        lines.append("各方：" + "；".join(esc(f"{v['who']}{v['stance']}（{v['check']}）") for v in views[:4]))
     lines.append(f"历史：{esc(r['history'])}" if r.get("history") else f"故事线（{r['story_status']}）：{esc(r['story'])}")
     if r.get("mood"):
         lines.append(f"情绪：{esc(r['mood'])}")

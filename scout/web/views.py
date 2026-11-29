@@ -63,7 +63,8 @@ RESEARCH = (("机会与策略", (("/screens", "screens", "策略筛选", "各规
                            ("/watchlist", "watchlist", "自选股", "关注的股票"))),
             ("观点与日程", (("/views", "views", "多来源观点", "每周的市场观点和个股、板块观点，论点逐条核对"),
                            ("/outlook", "outlook", "行业前景", "每周的行业判断（前向验证中）"),
-                           ("/calendar", "calendar", "事件日历", "宏观数据、美联储、财报、事件前瞻和复盘"))),
+                           ("/calendar", "calendar", "事件日历", "宏观数据、美联储、财报、事件前瞻和复盘"),
+                           ("/memory", "memory", "市场记忆", "按大盘、主线、宏观话题、板块、个股整理的记忆卡，和每次修改的理由"))),
             ("记录与知识", (("/ledger", "ledger", "判断台账", "Scout 和你的每个判断，按 5 / 20 / 60 日打分"),
                            ("/knowledge", "knowledge", "知识库", "检验过的结论，包括失败的"))))
 RESEARCH_KEYS = {k for _, pages in RESEARCH for _, k, _, _ in pages}
@@ -111,13 +112,44 @@ def market_read_card(rd: dict | None) -> str:
     r = rd["read"]
     drivers = "".join(f"<li><b>{e(d['title'])}</b>（证据{e(d['strength'])}" + (f"，主线：{e(d['theme'])}" if d.get("theme") else "")
                       + f"）：{e(d['explanation'])}</li>" for d in r["drivers"])
+    sources = rd.get("view_sources") or []
+    views_html = ""
+    if r.get("views"):
+        views_html = ("<p class='small'>各方怎么看：</p><ul class='small'>" + "".join(
+            f"<li>{e(market_read.view_line(v, sources[i] if i < len(sources) else '')[2:])}</li>" for i, v in enumerate(r["views"])) + "</ul>")
     return (f"<div class='card' style='margin-bottom:12px'><h3>市场解读 <span class='small muted'>{e(rd['asof'])}"
             f"{'' if rd['source'] == 'llm' else ' · 未通过校验，按规则整理'}</span></h3>"
             f"<div class='headline'>{e(r['headline'])}</div><p>{e(r['what_happened'])}</p><ol>{drivers}</ol>"
-            f"<p class='small'>新闻与数据：{e(r['media_vs_data'])}</p><p class='small'>故事线（{e(r['story_status'])}）：{e(r['story'])}</p>"
-            f"<p class='small'>放进最近几周看：{e(r.get('history') or '—')}</p>"
+            f"<p class='small'>新闻与数据：{e(r['media_vs_data'])}</p>{views_html}"
+            f"<p class='small'>放进记忆里看：{e(r.get('history') or '—')}</p>"
+            f"<p class='small'>故事线（{e(r['story_status'])}）：{e(r['story'])}</p>"
+            + (f"<p class='small'>昨天的反证条件：{e(r['yesterday_check'])}</p>" if (r.get('yesterday_check') or '无') != '无' else "") +
             f"<p class='small'>情绪：{e(r.get('mood') or '—')}</p><p class='small'>对你：{e(r['for_you'])}</p>"
             f"<p class='small'>什么会说明这个解释不对：{e(r['would_change'])}</p><p class='small muted'>{e(market_read.NOTE)}</p></div>")
+
+
+OP_ZH = {"add": "新增", "supersede": "被取代", "resolve": "结束", "archive": "移出视图", "raise": "调高重要度", "lower": "调低重要度",
+         "state": "改写现状", "new_subject": "新建卡", "dormant": "暂不天天看"}
+
+
+def memory_page(ov: dict) -> str:
+    cards = []
+    for c in ov["cards"]:
+        items = "".join(f"<li>[{e(i['类型'])}·{e(i['重要度'])}] {e(i['日期'])} {e(i['内容'])}"
+                        + (f" <span class='muted'>（{e('、'.join(i['来源']))}）</span>" if i.get("来源") else "")
+                        + (f" <span class='small'>之后：{e('、'.join(i['之后']))}</span>" if i.get("之后") else "")
+                        + (f" <span class='small'>到期 {e(i['到期'])}</span>" if i.get("到期") else "") + "</li>" for i in c["条目"])
+        ended = "".join(f"<li class='muted'>{e(x['日期'])} {e(x['内容'])} → {e(x['结束'])}</li>" for x in c["最近结束"])
+        cards.append(f"<div class='card'><h3>{e(c['对象'])} <span class='small muted'>{e(c['类型'])} · {e(c['状态'])} · 最近更新 {e(c['最近更新'])}</span></h3>"
+                     + (f"<p>{e(c['现状'])}</p>" if c["现状"] else "") + (f"<ol class='small'>{items}</ol>" if items else "<p class='small muted'>没有在用的条目</p>")
+                     + (f"<p class='small muted'>最近结束：</p><ul class='small'>{ended}</ul>" if ended else "") + "</div>")
+    edits = "".join(f"<tr><td>{e(x['asof'])}</td><td>{e(x['title'] or '')}</td><td>{e(OP_ZH.get(x['op'], x['op']))}</td>"
+                    f"<td>{e((x['text'] or '')[:80])}</td><td>{e(x['reason'] or '')}{'' if x['source'] == 'llm' else '（' + e(x['source']) + '）'}</td></tr>"
+                    for x in ov["edits"])
+    return ("<h2>市场记忆</h2><p class='small muted'>每天收盘解读之后，按当天的证据修改：一条留在卡上是因为它还在影响市场，不是因为它新；"
+            "结束、被取代、移出的条目都保留。卡由当天证据里出现的关键词调出，所以旧事再出现时会被想起。</p>"
+            + ("".join(cards) or "<p>还没有记忆卡，第一次收盘解读之后生成。</p>")
+            + (f"<h3>最近 30 天的修改</h3><table><tr><th>日期</th><th>卡</th><th>操作</th><th>条目</th><th>理由</th></tr>{edits}</table>" if edits else ""))
 
 
 def signed(x: float | None, digits: int = 1) -> str:

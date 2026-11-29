@@ -642,4 +642,26 @@ async def stats_text() -> str:
             f"相对持有 {pct(br.get('avg_edge_vs_hold'), 1, True)} | "
             f"👍{r['thumbs_up']} 👎{r['thumbs_down']}"
         )
+        note = live_vs_history(r["closed"], r.get("win_rate_net"), br.get("win_rate_net", br.get("win_rate")))
+        if note:
+            lines.append(f"  {esc(note)}")
     return "\n".join(lines)
+
+
+def live_vs_history(closed: int, live: float | None, hist: float | None) -> str | None:
+    """Whether the live win rate is within chance of the historical one: the binomial probability of a result at
+    least this far below (or above) it. Signals of the same weeks are correlated, so this understates the noise."""
+    from math import comb
+
+    if not closed or closed < 5 or live is None or not hist:
+        return None
+    wins = round(live * closed)
+    low = sum(comb(closed, k) * hist ** k * (1 - hist) ** (closed - k) for k in range(wins + 1))
+    high = sum(comb(closed, k) * hist ** k * (1 - hist) ** (closed - k) for k in range(wins, closed + 1))
+    chance = lambda p: "不到 0.1%" if p < 0.001 else f"约 {p * 100:.1f}%"  # noqa: E731
+    if low < 0.05:
+        return (f"实盘 {closed} 笔胜 {wins} 笔，按历史胜率这么差的概率{chance(low)}，低于随机范围；"
+                "不过同期信号常在同一次下跌里一起止损，彼此不独立，实际偶然性比这个大")
+    if high < 0.05:
+        return f"实盘 {closed} 笔胜 {wins} 笔，明显好于历史（按历史胜率这么好的概率{chance(high)}），同样要考虑同期信号相关"
+    return f"实盘 {closed} 笔，和历史的差别在随机范围内，样本还小"

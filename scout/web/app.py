@@ -1139,6 +1139,13 @@ async def views_page(_: str = Depends(require_auth)) -> str:
     return views.views_page(recs, scored, await weekly_view.latest())
 
 
+@app.get("/memory", response_class=HTMLResponse)
+async def memory_page(_: str = Depends(require_auth)) -> str:
+    from scout import memory_cards
+
+    return views.layout("市场记忆", "memory", views.memory_page(await memory_cards.overview(date.today())))
+
+
 @app.get("/calendar", response_class=HTMLResponse)
 async def calendar_page(_: str = Depends(require_auth)) -> str:
     from scout import event_calendar
