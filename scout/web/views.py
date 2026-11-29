@@ -57,7 +57,8 @@ ul.rrgread{list-style:none;padding:0;margin:6px 0}ul.rrgread li{padding:2px 0}
 
 
 # Navigation (user's request 2026-11-25: fewer entries): the daily pages up front, the research pages behind 研究
-RESEARCH = (("机会与策略", (("/screens", "screens", "策略筛选", "各规则、打法和基本面角度今天选中了谁，以及每个的检验状态"),
+RESEARCH = (("我的规则", (("/rules", "rules", "我的规则", "大盘过滤、20% 回落止损、趋势仓位的当前状态，以及哪些策略可以参考"),)),
+            ("机会与策略", (("/screens", "screens", "策略筛选", "各规则、打法和基本面角度今天选中了谁，以及每个的检验状态"),
                            ("/ideas", "ideas", "机会看板", "规则机会卡的状态（多数规则检验未通过，只作记录）"),
                            ("/scoreboard", "scoreboard", "记分板", "每条规则的回放和实盘记录"),
                            ("/watchlist", "watchlist", "自选股", "关注的股票"))),
@@ -126,6 +127,59 @@ def market_read_card(rd: dict | None) -> str:
             + (f"<p class='small'>昨天的反证条件：{e(r['yesterday_check'])}</p>" if (r.get('yesterday_check') or '无') != '无' else "") +
             f"<p class='small'>情绪：{e(r.get('mood') or '—')}</p><p class='small'>对你：{e(r['for_you'])}</p>"
             f"<p class='small'>什么会说明这个解释不对：{e(r['would_change'])}</p><p class='small muted'>{e(market_read.NOTE)}</p></div>")
+
+
+def rules_page(ov: dict, today: date) -> str:
+    mf, bar, spy = ov["filter"], ov["bar"], ov["spy"]
+    head = "<h2>我的规则</h2><p class='small muted'>你现在用的三条规则的当前状态，和 Scout 的研究里哪些可以参考。Scout 不下单。</p>"
+    if mf:
+        state = "避险：不新买入，核心仓卖出转现金" if mf["off"] else "正常：可以按计划买入"
+        f = (f"<div class='card'><h3>1. 大盘过滤：{e(state)}</h3><p>SPY {e(mf['month_end'])} 月末收盘 {mf['close']:.2f}，"
+             f"10 个月均值 {mf['mean']:.2f}（{mf['gap'] * 100:+.1f}%）" + (f"；自 {e(mf['since'])} 起" if mf.get("since") else "") + "。</p>")
+        if bar and spy:
+            gap = spy["close"] / bar - 1
+            f += (f"<p>本月（{today:%Y-%m}）月末收盘要不低于 <b>{bar:.2f}</b> 才保持正常；最新收盘 {spy['close']:.2f}（{e(spy['date'])}），"
+                  f"{'高于' if gap >= 0 else '低于'} {abs(gap) * 100:.1f}%。月中的涨跌不改变状态，只看月末收盘。</p>")
+        f += "<p class='small muted'>规则：每月最后一个交易日收盘后判断，SPY 低于最近 10 个月末收盘的平均就转为避险。</p></div>"
+    else:
+        f = "<div class='card'><h3>1. 大盘过滤</h3><p>SPY 历史不足 10 个月末，暂无状态。</p></div>"
+    def stop_row(x: dict) -> str:
+        price = "—" if x["price"] is None else f"{x['price']:.2f}"
+        stop = "核心仓：看大盘过滤" if x["core"] else ("—" if x["stop"] is None else f"{x['stop']:.2f}")
+        dist = "" if x["to_stop"] is None else signed(x["to_stop"])
+        hit = f"⚠️ {e(x['hit'])} 触发，下一个开盘卖出全部" if x["hit"] else ""
+        return f"<tr><td>{e(x['ticker'])}</td><td>{price}</td><td>{stop}</td><td>{dist}</td><td>{hit}</td></tr>"
+
+    rows = "".join(stop_row(x) for x in ov["stops"])
+    s2 = (f"<div class='card'><h3>2. 20% 回落止损</h3><table><tr><th>代码</th><th>收盘</th><th>止损</th><th>距止损</th><th>状态</th></tr>{rows}</table>"
+          "<p class='small muted'>规则：收盘低于买入以来最高收盘的 80%，下一个交易日开盘全部卖出；止损只升不降，不分批、不设目标。</p></div>")
+    sl = ov.get("sleeve")
+    if sl:
+        total = sl["total"] or 0
+        held = [r for r in sl["rows"] if r["目标"] >= 0.05]
+        trs = "".join(f"<tr><td>{e(r['代码'])} {e(r['名称'])}</td><td>{e(r['类别'])}</td><td>{'' if r['趋势强度'] is None else r['趋势强度']}</td>"
+                      f"<td>{r['目标'] * 100:.0f}%</td><td>{r['目标'] / total * 100 if total > 1 else r['目标'] * 100:.0f}%</td>"
+                      f"<td>{r['不调仓区间'][0] * 100:.0f}–{r['不调仓区间'][1] * 100:.0f}%</td></tr>" for r in sl["rows"])
+        s3 = (f"<div class='card'><h3>3. 趋势仓位目标 <span class='small muted'>{e(sl['asof'])} 收盘后</span></h3>"
+              f"<table><tr><th>ETF</th><th>类别</th><th>趋势强度（0–20）</th><th>目标（按回测）</th><th>不加杠杆</th><th>不调仓区间</th></tr>{trs}</table>"
+              f"<p>按回测的目标合计 {total * 100:.0f}%" + ("：超过 100%。这套规则按 12% 年化波动配仓，低波动的资产（美元、债券）要放很大仓位"
+                                                       "才达到同样的波动，回测里允许这样的杠杆并计了融资成本（2003–2026 年回测里目标合计的中位数约 140%，十分之九的日子在 243% 以下）。"
+                                                       "「不加杠杆」一栏按比例缩到 100%，"
+                                                       "那不是回测检验过的版本，波动和收益都会更低。" if total > 1 else f"，其余 {sl['cash'] * 100:.0f}% 现金。")
+              + (f"现在只有 {'、'.join(r['代码'] for r in held)} 的趋势向上，目标集中在{'它' if len(held) == 1 else '这几只'}上；"
+                 "趋势向下或走平的资产不持有。" if len(held) <= 2 and held else "")
+              + "</p><p class='small muted'>规则（trend_sleeve_v1）：六个速度的均线趋势合成、12% 波动目标、按资产类别分配；趋势向下的资产不持有；"
+                "持仓在不调仓区间内就不动。回测：80% 核心 + 20% 这部分，回撤 −24.2% → −17.5%。数据用 Yahoo（回测用的是 Sharadar），只作参考。</p></div>")
+    else:
+        s3 = "<div class='card'><h3>3. 趋势仓位目标</h3><p>还没有计算，每个交易日收盘后生成。</p></div>"
+    tiers = ""
+    for name in dict.fromkeys(x["tier"] for x in ov["tiers"]):
+        items = "".join(f"<li><b>{e(x['title'])}</b> <span class='small muted'>（{e(x['status'])}）</span><br><span class='small'>{e(x['evidence'])}。"
+                        f"用法：{e(x['use'])}</span></li>" for x in ov["tiers"] if x["tier"] == name)
+        tiers += f"<h4>{e(name)}</h4><ul>{items}</ul>"
+    s4 = (f"<div class='card'><h3>4. Scout 的策略：哪些可以参考</h3>{tiers}<p class='small muted'>状态实时读自知识库；"
+          "详细的证据和失败记录见「知识库」。整理于 2026-11-29。</p></div>")
+    return head + f + s2 + s3 + s4
 
 
 OP_ZH = {"add": "新增", "supersede": "被取代", "resolve": "结束", "archive": "移出视图", "raise": "调高重要度", "lower": "调低重要度",

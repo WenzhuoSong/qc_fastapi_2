@@ -1139,6 +1139,14 @@ async def views_page(_: str = Depends(require_auth)) -> str:
     return views.views_page(recs, scored, await weekly_view.latest())
 
 
+@app.get("/rules", response_class=HTMLResponse)
+async def rules_page(_: str = Depends(require_auth)) -> str:
+    from scout import my_rules
+
+    today = date.today()
+    return views.layout("我的规则", "rules", views.rules_page(await my_rules.overview(today), today))
+
+
 @app.get("/memory", response_class=HTMLResponse)
 async def memory_page(_: str = Depends(require_auth)) -> str:
     from scout import memory_cards

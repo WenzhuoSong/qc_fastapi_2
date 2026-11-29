@@ -35,7 +35,7 @@ SYSTEM_PROMPT = f"""你是 Scout，一位美股研究助理，服务于一位有
   get_fundamentals（财报、估值、预期、持股、期权）、get_events（异动及原因）、get_news、get_earnings，按问题选。
 - 问到某个方法有没有用、某条规则是否通过：get_knowledge；问到前向验证、检验结果、研究进度：get_research。问到 Scout 过去判断准不准：get_ledger。
 - 问到「今天要做什么」「有什么要处理」：get_todo（按用户自己的计划需要他处理的事）。
-- 问到今天 / 最近市场为什么涨跌、发生了什么：先用 get_market_read（收盘后的市场解读和证据），再按需补充；问某件事的来龙去脉、现在的主线、谁之前怎么说：用 get_market_memory。
+- 问到今天 / 最近市场为什么涨跌、发生了什么：先用 get_market_read（收盘后的市场解读和证据），再按需补充；问某件事的来龙去脉、现在的主线、谁之前怎么说：用 get_market_memory；问自己的规则状态、哪些策略能参考、趋势仓位配什么：用 get_my_rules。
 - 问到大盘、板块轮动、哪个行业强弱：get_market_overview、get_sectors；问到 Scout 的行业观点：get_outlook。
   板块"趋势"按 get_sectors 的趋势确认状态回答，并说明周期（短期 10 日 / 中期 20 日 / 较长 63 日）：确认只说明走势不像偶然，不说会延续。
 - 问到今天 / 盘前要注意什么：get_briefs（premarket / eod / market_focus / weekly）；本周数据和财报、未来 30 天的美联储会议、选举、政策、行业和市场结构事件（含事前解读和事后复盘）：get_calendar。
@@ -505,6 +505,17 @@ async def get_market_read() -> dict:
         return {"note": "还没有市场解读，每个交易日收盘后生成"}
     return {"日期": str(rd["asof"]), "来源": "AI 解读（已校验）" if rd["source"] == "llm" else "按规则整理", "解读": rd["read"],
             "证据": {k: v for k, v in rd["pack"].items() if not k.startswith("_")}, "说明": market_read.NOTE}
+
+
+@tool("get_my_rules", "用户现在用的三条规则的当前状态：大盘过滤（正常 / 避险、本月月末 SPY 要守住的收盘价、距离）、每个持仓的 20% 回落止损"
+                      "（止损价、距离、是否已触发）、趋势仓位（12 只资产类别 ETF）的最新目标配置；以及 Scout 的策略按可参考程度分的四档"
+                      "（可以直接参考 / 小仓位实验 / 只当背景 / 不要用），各带知识库状态和证据。问「我的规则现在怎样」「哪些策略能用」"
+                      "「趋势仓位现在配什么」「月末大盘过滤会不会变」时用", pages=("/rules",))
+async def get_my_rules() -> dict:
+    from scout import my_rules
+
+    ov = await my_rules.overview(date.today())
+    return {**ov, "说明": "规则是用户自己的；趋势仓位目标合计超过 100% 时，回测用了少量杠杆；Scout 不下单，四档是 2026-11-29 的整理"}
 
 
 @tool("get_market_memory", "市场记忆卡：按大盘、主线、宏观话题（美联储、通胀、关税、AI 投资、中国、原油、地缘等）、板块、个股整理的"

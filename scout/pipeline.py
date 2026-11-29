@@ -256,6 +256,13 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
     except Exception as exc:
         logger.warning("b0 ranking failed: %s", exc)
         summary["b0_rank"] = f"failed: {type(exc).__name__}"
+    try:                               # the trend sleeve's targets (trend_sleeve_v1; information only)
+        from scout import trend_sleeve_live
+
+        summary["trend_sleeve"] = await trend_sleeve_live.store(asof)
+    except Exception as exc:
+        logger.warning("trend sleeve failed: %s", exc)
+        summary["trend_sleeve"] = f"failed: {type(exc).__name__}"
     try:                               # forward test of gated rules (G3); never blocks the scan
         from scout import forward
 
