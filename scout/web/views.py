@@ -119,7 +119,7 @@ def market_read_card(rd: dict | None) -> str:
         views_html = ("<p class='small'>各方怎么看：</p><ul class='small'>" + "".join(
             f"<li>{e(market_read.view_line(v, sources[i] if i < len(sources) else '')[2:])}</li>" for i, v in enumerate(r["views"])) + "</ul>")
     return (f"<div class='card' style='margin-bottom:12px'><h3>市场解读 <span class='small muted'>{e(rd['asof'])}"
-            f"{'' if rd['source'] == 'llm' else ' · 未通过校验，按规则整理'}</span></h3>"
+            f"{ {'llm': '', 'off': ' · 模型写作已关闭，按规则整理'}.get(rd['source'], ' · 未通过校验，按规则整理') }</span></h3>"
             f"<div class='headline'>{e(r['headline'])}</div><p>{e(r['what_happened'])}</p><ol>{drivers}</ol>"
             f"<p class='small'>新闻与数据：{e(r['media_vs_data'])}</p>{views_html}"
             f"<p class='small'>放进记忆里看：{e(r.get('history') or '—')}</p>"

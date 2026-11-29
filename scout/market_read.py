@@ -618,7 +618,7 @@ def fallback(pack: dict) -> Read:
         drivers = [Driver(title="普通波动", explanation="没有读数超出日常波动", evidence=["move.SPY"], strength="弱", theme="（规则整理）")]
     return Read(headline=f"标普 500 当日 {spy.get('当日', '—')}" + ("，有读数超出日常波动" if odd else "，在日常波动之内"),
                 what_happened="、".join(f"{m['名称']} {m['当日']}" for m in pack["moves"][:4]),
-                drivers=drivers[:4], media_vs_data="（AI 解读未通过校验，没有对照新闻）",
+                drivers=drivers[:4], media_vs_data="（按规则整理，没有对照新闻）",
                 views=[], story_status="无前一天" if pack.get("yesterday") is None else "新出现", story="（按规则整理，没有对照昨天）",
                 yesterday_check="无" if pack.get("yesterday") is None else "（按规则整理，没有核对）",
                 for_you="持仓照计划管理", would_change="—", history="（按规则整理，没有对照历史）",
@@ -628,7 +628,7 @@ def fallback(pack: dict) -> Read:
 async def write(pack: dict) -> tuple[Read, str, list]:
     settings = get_scout_settings()
     if not settings.openai_api_key:
-        return fallback(pack), "rules", []
+        return fallback(pack), "off", []
     from scout.viewdesk import strict_schema
 
     messages = [{"role": "user", "content": json.dumps({k: v for k, v in pack.items() if not k.startswith("_")},
@@ -709,7 +709,7 @@ def render_text(r: Read, asof: date, source: str, pack: dict | None = None) -> s
     if r.yesterday_check.strip() != "无":
         lines.append(f"昨天的反证条件：{r.yesterday_check}")
     lines += [f"对你：{r.for_you}", f"情绪：{r.mood}", f"什么会说明这个解释不对：{r.would_change}",
-              f"（{NOTE}" + ("；AI 解读未通过校验，按规则整理" if source != "llm" else "") + "）"]
+              f"（{NOTE}" + ({"llm": "", "off": "；模型写作已关闭，按规则整理"}.get(source, "；AI 解读未通过校验，按规则整理")) + "）"]
     return "\n".join(lines)
 
 

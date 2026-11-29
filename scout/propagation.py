@@ -110,7 +110,10 @@ async def judge(src: dict, links: list[dict]) -> tuple[list[dict], str]:
 async def run(asof: date, hours: int = 24) -> dict:
     """Judge the last `hours` of news; store, ledger, return the signals for the push."""
     from scout import ledger
+    from scout.config import get_scout_settings
 
+    if not get_scout_settings().openai_api_key:          # model writing switched off for this service
+        return {"skipped": "no model key", "signals_list": []}
     srcs = (await sources(int(time.time()) - hours * 3600))[:MAX_SOURCES]
     sem = asyncio.Semaphore(CONCURRENCY)
     signals: list[dict] = []

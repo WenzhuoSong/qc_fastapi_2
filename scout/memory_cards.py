@@ -31,6 +31,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from scout import db
+from scout.config import get_scout_settings
 
 logger = logging.getLogger("scout.memory_cards")
 
@@ -392,11 +393,12 @@ def over_cap(items: list[dict]) -> list[dict]:
 async def update(read: dict, pack: dict, series: dict[str, pd.Series], asof: date) -> dict:
     """After the read: a theme card for each driver, one editor call, validated edits, the cap."""
     from scout import responses
-    from scout.config import get_scout_settings
     from scout.market_read import keys
     from scout.thesis import allowed_numbers
     from scout.viewdesk import strict_schema
 
+    if not get_scout_settings().openai_api_key:
+        return {"skipped": "no model key"}
     await bootstrap(asof)
     if await db.fetch_one("SELECT 1 FROM scout.memory_edits WHERE asof = :d AND source = 'llm' LIMIT 1", {"d": asof}):
         return {"skipped": "这个交易日已经整理过（重跑不重复记）"}

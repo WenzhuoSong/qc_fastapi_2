@@ -70,3 +70,6 @@ quantconnect_newbase_validation_reports/
 newbase_validation_results_bundle.json
 quantconnect_newbase_validation_results_upload.zip
 exports/
+
+# Claude Code analyst: data packs and daily notes (personal, never committed)
+journal/

@@ -293,6 +293,8 @@ async def store_profile(doc: dict, profile: dict, report: dict, model: str, idx:
 
 async def refresh(tickers: list[str] | None = None, force: bool = False) -> dict:
     """Profile every scanned stock whose latest annual report has no profile yet (or the given tickers)."""
+    if not get_scout_settings().openai_api_key:          # model parsing switched off for this service
+        return {"skipped": "no model key"}
     inst = await db.fetch_all("SELECT ticker, name, kind FROM scout.instruments WHERE in_scan")
     idx = name_index(inst)
     names = tickers or [r["ticker"] for r in inst if r["kind"] == "stock"]
