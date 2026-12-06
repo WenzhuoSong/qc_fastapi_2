@@ -46,7 +46,7 @@ The user's question decides the format, not what the data happens to contain. Pi
 | 盘中 / 现在怎么样 / 有什么变化 | B 盘中 |
 | 复盘 / 收盘 / 今天市场怎么走 (after the close) | C 盘后 |
 | 最近市场怎么看 / 某板块 / 某主题 / 某新闻怎么解读 | D 市场分析 |
-| 今天有哪些机会 / 有没有信号 / 扫描 | E 机会 |
+| 今天有哪些机会 / 有没有信号 / 扫描 | E 机会 (Scout + outside search; Scout only when asked for Scout's signals alone) |
 | X 怎么样 / 分析 X | F 个股 |
 | 我想买 / 卖 X, X 能买吗, 按计划能不能…, X 回到买入区了吗 | G 计划核对 |
 | 周复盘 | H 周复盘 (`references/workflows.md`) |
@@ -96,17 +96,22 @@ incomplete, use the full format with 待确认 where data is missing.
 
 **D 市场分析** — **判断**（一句，带不确定性）→ **两项关键证据** → **最有力的相反证据** → **对持仓 / 计划的影响**.
 
-**E 机会** — **范围**（来源：Scout 信号看板 / 候选 / 我的扫描；数据时间；共 N 个）→ **候选表**（固定列：标的｜信号及等级｜距买入区｜机会判断｜主要风险）→
-**最值得进一步核查的一项**及原因. The table holds signals of tested tiers (small experiment and above) only;
-background-tier daily candidates go in one line under 范围 (count + tickers). Rejected rules never appear; signals outside their zone that were already
-analysed get one line only when their state changed.
+**E 机会** — 当用户问"有哪些机会"时，主动使用 Scout 和当前可用的外部工具发现候选；候选可以来自任一来源；按证据质量、
+时效性和下一步核查价值排序，分别标明发现来源、研究判断和计划状态 (how: `references/discovery.md`). Sections:
+**范围**（Scout 部分 + this time's outside path(s) and why; data time; N candidates; background-tier daily candidates in
+one line, count + tickers）→ **候选表**（固定列：标的｜发现来源｜机会假设与依据｜研究判断｜计划状态｜下一步核查）→
+**最值得先查的一项**（`先查 X：…` with its three lines: 市场看法 / 额外依据 / 什么结果会削弱它）. 计划状态 carries a rule's
+zone and window only when a rule signal exists (`突破回踩 12-03：高于区间 12.0%，剩 9 日`); fills and the user's own
+actions are state there (`Scout 策略记录 MM-DD 成交`; `你的账户未买`), never in 研究判断. Rejected rules never appear as
+plan status; a Scout signal outside its zone that was already analysed gets one line only when its state changed.
+No candidate passes step 3 of `references/discovery.md` → 候选表：无, saying which paths were searched.
 
 **F 个股** — **判断与观察期限** → **关键驱动**（发生了什么 + 解释力，见 Step 3）→ **估值与市场预期**（多于一种尺度；预期修正 vs 目标价）→
 **最大反方证据** → **什么会改变判断**. Includes Scout's view of the stock tested per Step 3 (同意 / 不同意 / 无法区分).
 
 **G 计划核对** — **判定**（符合计划 / 不符合计划 / 计划未覆盖 / **数据不足，暂无法判定**）→ **检查表**（each line ✅ / ❌ / ⚠️ / ❔待确认 with the
-number and its data time）→ **仓位与止损** → **机会本身**（the independent analysis, `references/opportunity.md`: its verdict
-and one sentence of reason, readable without F）→ **下单前清单**（only if the user goes ahead, `references/trade-check.md`）.
+number and its data time）→ **仓位与止损** → **机会本身**（the independent analysis, `references/opportunity.md`, in its
+short form: verdict, one reason, 额外依据 有/无, 窗口内事件 date or 无; readable without F）→ **下单前清单**（only if the user goes ahead, `references/trade-check.md`）.
 "X 回到买入区了吗" is G reduced to: price, zone, window left, data time.
 
 **Verdict.** First name the signal that applies to *this* buy: a live Scout signal on the stock whose window is
@@ -168,11 +173,27 @@ held) may follow in every case.
   事实（checked against that day's data, closed at once）/ 解释（获得支持 / 出现反证 / 证据不足）/
   预期（direction, threshold, deadline written in advance; 成立 / 被证伪 / 过期）. Only 预期 lines count toward the hit
   rate, reported with the sample size. A falsified line is said plainly in the next C.
-- **Shadow record** (`journal/shadow.csv`): every Scout signal you analysed (E's highlighted item, every F / G on
-  a signal): date, ticker, rule, Scout's levels, your verdict (支持 / 保留 / 证据不足), the one main reason, the
-  window (the rule's own). Kept whether or not the user trades it. The weekly review scores closed rows with the
-  rule's own entry / exit vs SPY, by verdict group; below 20 rows per group report the distribution and examples
-  only, and never change sizing on it.
+- **Shadow record** (`journal/shadow.csv`), columns
+  `date,judged_at,ticker,origin,scout_signal_at_discovery,rule,signal_date,zone,stop,target,depth,verdict,main_reason,variant,catalyst,trap,window,benchmark,note`:
+  - **Scope**: every E table row and every eligible Scout signal (tested tier, window open) seen in an E answer or
+    the close review, one row each, analysed or not: `depth` = 初筛 / 深评. `origin` = the first source (Scout
+    board / Scout event / EDGAR / peer report / supply chain / index / insider / macro); `scout_signal_at_discovery`
+    = 有 / 无. Empty = not recorded at the time; `无` = checked and none.
+  - **Frozen time**: `judged_at` (date + New York time) is when the hypothesis or verdict was first available. A
+    later answer adds a row, never edits one. A Scout signal appearing later keeps the original `origin`.
+  - **Scoring (weekly review, closed rows)**, two separate questions:
+    1. *With a Scout signal at discovery: how well did Claude filter?* (a) the rule on all such rows; (b) the same
+       rows minus those Claude filtered out — the filter, fixed in advance, drops only 证据不足 and 不成立; rows not
+       deep-analysed default to the rule (kept). Both groups use the same entry and fill conditions: a judged
+       signal enters at the first executable price after its first `judged_at` in both (a) and (b); an unjudged one
+       at the rule's own fill in both. Same exit, cost and cash treatment. A signal judged several times counts once,
+       at its first `judged_at`. Report (b) - (a), losses avoided and gains missed.
+    2. *Without a Scout signal: what did Claude find?* At the window's end (`window`): was the hypothesis
+       supported (its verification condition in `note`), the return from the first executable price after
+       `judged_at` vs the `benchmark` chosen in advance, and whether Scout later signalled the stock (the row keeps
+       its original `origin`).
+  - Below 20 rows per group report the distribution and examples only; never change sizing on it; no group
+    difference alone confirms that the analysis adds value.
 
 ## Boundaries
 
