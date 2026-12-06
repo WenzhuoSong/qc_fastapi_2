@@ -97,10 +97,14 @@ incomplete, use the full format with 待确认 where data is missing.
 **D 市场分析** — **判断**（一句，带不确定性）→ **两项关键证据** → **最有力的相反证据** → **对持仓 / 计划的影响**.
 
 **E 机会** — 当用户问"有哪些机会"时，主动使用 Scout 和当前可用的外部工具发现候选；候选可以来自任一来源；按证据质量、
-时效性和下一步核查价值排序，分别标明发现来源、研究判断和计划状态 (how: `references/discovery.md`). Sections:
+时效性和下一步核查价值排序，分别标明发现来源、研究判断和计划状态 (how: `references/discovery.md`). Disclosure paths
+screen on content first, then price (a material change with a small reaction is a lead too); stocks moved by one
+event and one hypothesis are one theme row; the first candidate's deciding check is done before answering. Sections:
 **范围**（Scout 部分 + this time's outside path(s) and why; data time; N candidates; background-tier daily candidates in
 one line, count + tickers）→ **候选表**（固定列：标的｜发现来源｜机会假设与依据｜研究判断｜计划状态｜下一步核查）→
-**最值得先查的一项**（`先查 X：…` with its three lines: 市场看法 / 额外依据 / 什么结果会削弱它）. 计划状态 carries a rule's
+**逐个分析**（one block per row or theme: 市场 / 新闻 / 产业 / 判断, `references/discovery.md` step 4; the 研究判断
+cell is the one-line 判断 plus its label, never a label alone）→ **最值得先查的一项**（`先查 X：…` with its three lines: 市场看法 / 额外依据 / 什么结果会削弱它）. 计划状态 is checked for every row,
+including stocks outside Scout's universe (`journal/tools/rule_check.py`). 计划状态 carries a rule's
 zone and window only when a rule signal exists (`突破回踩 12-03：高于区间 12.0%，剩 9 日`); fills and the user's own
 actions are state there (`Scout 策略记录 MM-DD 成交`; `你的账户未买`), never in 研究判断. Rejected rules never appear as
 plan status; a Scout signal outside its zone that was already analysed gets one line only when its state changed.

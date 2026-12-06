@@ -22,6 +22,14 @@ propagation hints (`get_propagation`), the day's market read (unusual sectors / 
 
 Hot news, top-gainer lists and stale targets alone are leads, not candidates.
 
+**Disclosure paths screen on content first, price second.** Read what each filing in the window says (guidance
+raised / cut / withdrawn, a margin or mix change, a large contract, capital return, a deal) before looking at the
+stock, then look for two kinds of lead:
+- **a large move**: the price reacted beyond its own daily sigmas;
+- **a mismatch**: a material change with a small, or opposite, price reaction (under 2σ is not a reason to skip).
+Never add a price threshold of your own to skip filings. If only the movers were read this time, say so in 范围
+(`外部：EDGAR 8-K 2.02 ｜ 12-03 至 12-05 ｜ 只看了异动股，未读其余 N 份`). Zero leads of either kind is a valid result.
+
 **A path counts as done only if it could surface names outside Scout's list** (a scan of this session's new
 results and guidance, a peer's report traced to the companies it affects). Opening BAH's filing to explain a move
 Scout already found is verification, not discovery. 范围 records each path in one line:
@@ -44,30 +52,84 @@ A stock enters the table only with three answers:
 
 A key input that the tools cannot get is written as the gap (`一致预期未取得`), never estimated.
 
+**Three expectations, kept apart** (never merged into "预期"): the company's own earlier guidance (from its previous
+release), the analysts' consensus before the announcement (dated, from a source that timestamps it), and the price
+reaction after it. A beat against one is not a beat against the others.
+
+**One theme per event and hypothesis.** Stocks moved by the same event and tested by the same hypothesis (a peer's
+guidance lifting a group; a sector ETF and its sub-industry ETF) are one research theme, not several candidates:
+one table row for the theme, its stocks listed inside with each one's role, its own signal and its own dates
+(e.g. 政府 IT 服务：SAIC 经营证据 ｜ BAH 规则信号与入场窗口 ｜ CACI 公告前一天先动，检验时间线 ｜ LDOS 同业对照).
+Split a stock out only when it has evidence of its own. Reviews count themes and stocks separately, so one
+industry story is never counted as several independent finds.
+
 ## 4. Research verdict and plan status, separately
 
-- **研究判断** (how much research time it deserves): `值得深评` / `线索` / after a full analysis
-  (`references/opportunity.md`) `支持 / 保留 / 证据不足 / 不成立`. An outside discovery may rank first.
-- **计划状态** depends on the signal state at the time of the query, not on where the name was found:
+**研究判断 is an analysis, not a label.** Every row in the table gets, below the table, a block with three angles
+(short, each one or two sentences, with dated sources):
+
+- `市场：` the price reaction in the stock's own daily sigmas, vs its sector ETF and 2–3 named peers the same day;
+  what was priced before (pre-announcement consensus, options-implied move, short interest, valuation vs its own
+  history and peers); whether the reaction is larger or smaller than the change in fundamentals would justify.
+- `新闻：` the event at its primary source (what changed, by how much, vs the company's earlier guidance); what
+  management said about the drivers; named outside views (sell-side changes, reports), each marked 已核实 / 未核实.
+- `产业：` the industry's own state — demand drivers (budgets, orders, prices, volumes), peers' recent reports and
+  guidance, policy or supply-chain news, the sector's trend in Scout — and whether this company's news fits the
+  industry or is company-specific.
+- `判断：` which way the evidence leans and why (偏正面 / 偏负面 / 分歧), the main counter-argument, then the
+  label: `值得深评` / `线索` / after a full analysis (`references/opportunity.md`) `支持 / 保留 / 证据不足 / 不成立`.
+  `证据不足` always says what the available evidence leans to and which missing input would decide it.
+
+The table's 研究判断 cell holds the one-line 判断 (`偏正面：…｜值得深评`); the label never stands alone. Rows of the
+same theme share one block, with a line per stock where they differ. Industry facts come from outside sources
+(trade data, peers' filings, policy) as much as from Scout; a gap is searched before it is written as a gap.
+
+**计划状态 from data, inside or outside Scout.** Check every row against the user's rules whatever the source:
 
 | Situation | 计划状态 |
 |---|---|
-| Found outside; Scout has an applicable signal | the rule, its zone and window (origin stays the outside source) |
-| Found outside; checked, no applicable entry rule | `计划未覆盖` — no rule size |
-| Found outside; signal board failed to load | `待确认（信号看板未读取）`; the shadow row's `scout_signal_at_discovery` is left empty, never `无` |
-| Scout signal | the rule, its zone and window; fills and the user's actions as state |
+| Scout signal (in Scout's universe) | the rule, its zone and window; fills and the user's actions as state |
+| Found outside, in Scout's universe | Scout's signal board: the applicable signal with zone and window, else `计划未覆盖（已查信号看板，无适用信号）` |
+| Found outside, **not** in Scout's universe | recompute with outside bars: `journal/tools/rule_check.py` (see `references/tools.md`) runs Scout's own rules on Yahoo bars ranked against Scout's universe. Report the tested rules' result (`突破回踩：未触发，12-04 跳空 6% 不满足"非跳空"`), Scout's liquidity filter, and that it is a recomputation (`外部数据复算`), never a Scout signal |
+| Signal board or recomputation failed | `待确认（信号看板未读取）` / `待确认（复算失败：原因）`; the shadow row's `scout_signal_at_discovery` stays empty, never `无` |
+
+Then, in the same cell or the block below, the plan facts that apply to any buy: the market filter, the 20 %
+trailing stop level from the current price, satellite room, earnings within the likely holding window (date from
+the company or Yahoo), and the stock's daily sigma. A recomputed hit of a tested rule is reported with its levels
+and goes through G before any action; candidate or rejected rules that hit are not plan status (one note at most:
+`另：已否定的 z 分数超跌规则 12-04 命中，不用`). `计划未覆盖` means no tested rule applies — it is a result of the
+check, never a reason to skip it.
 
 A name that later triggers an existing rule goes through G at that time like any other signal; no new rule is
 needed because it was first found outside.
 
 ## 5. Order and priority
 
-No score. Order by evidence quality (primary source > Scout number > report), freshness (this session first), then
-the value of the next check (could it change the verdict soon, before a dated event). Under the table one line:
-`先查 X：…`. Trapped signals (`references/opportunity.md` step 0) stay listed with the event in 机会假设与依据.
+No score. Order by how well the hypothesis is evidenced, freshness (this session first), then the value of the
+next check (could it change the verdict soon, before a dated event). Trapped signals (`references/opportunity.md`
+step 0) stay listed with the event in 机会假设与依据.
+
+**Evidence by proposition, not one ranking of sources.** Each claim has its own right source:
+
+| Claim | Source that settles it |
+|---|---|
+| what changed (guidance, margin, contract) and by how much | the company's filings, this one and the previous one |
+| what the market expected before the news | a dated pre-announcement consensus, options-implied move |
+| how much the stock moved vs peers and its sector | Scout bars, daily sigmas, norms |
+| why it moved | the event's timing vs the move, peers the same day; a report is a lead until its footprint is checked |
+
+An opened 8-K proves what changed, not that the market underpriced it: "mispriced" needs the second and third rows
+as well.
+
+**Finish the deciding check on the first candidate before answering.** For the candidate ranked first, do the one
+check most likely to change its verdict that can be done now with the tools at hand (e.g. from two releases: how
+much of a full-year guidance raise is the quarter's beat vs the company's own prior guidance, and what that implies
+for the rest of the year). Put its result in 机会假设与依据 and the `先查` line; leave in 下一步核查 only what could
+not be settled now. Under the table one line: `先查 X：…`.
 
 ## 6. Record
 
-Every table row goes into `journal/shadow.csv` (SKILL.md Step 4) with `origin` and `scout_signal_at_discovery`.
+Every table row goes into `journal/shadow.csv` (SKILL.md Step 4) with `origin` and `scout_signal_at_discovery`;
+a theme gets one row per stock, all with the same `catalyst` (`主题:<名称>`), so scoring can count it once.
 An outside discovery also needs, frozen at `judged_at`: the hypothesis, the observation window, the benchmark
 chosen in advance (sector ETF, else SPY) and the verification condition (`note`).
