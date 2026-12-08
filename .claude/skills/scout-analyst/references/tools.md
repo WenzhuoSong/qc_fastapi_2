@@ -20,3 +20,27 @@ liquidity filter (Scout's min price and dollar volume), each rule's conditions o
 failed with values), hits in the last 10 sessions with the rule's levels, the 20 % stop from the last close, the
 63-day daily sigma. Tickers already in Scout's universe are skipped (use the signal board). It is a
 recomputation on Yahoo data: label it so, and never call a hit a Scout signal. Takes about a minute.
+
+## Implied expectations and earnings quality (USD US-GAAP filers)
+
+```bash
+.venv/bin/python journal/tools/implied_expectations.py ULTA 673          # price = the live price you quote
+.venv/bin/python journal/tools/implied_expectations.py DE 648 --no-fcf   # finance arm: equity model only
+```
+
+SEC Company Facts supplies financials through the latest usable 10-K or 10-Q. Verify the cover-page share count
+against the quoted price's split basis and share classes, or pass `--market-cap` with verified equity market value
+in USD at the quoted price. Use `--cik` if ticker resolution needs an override. The default equity discount rates
+are 8 / 9 / 10% (`--r` to change). The cash-flow proxy assumes zero net borrowing and compares discounted cash
+flow to market cap. Use `--mature-roe 0.15` (an example, not a default) to add a linear ROE fade over ten years
+to a justified lower terminal ROE. Missing or misaligned SBC data is called out explicitly. For growth, `n/a`
+means unsuitable inputs or no unique solution found in the search range.
+
+`journal/tools/implied_screen.py [r]` uses filings dated before the price session. It prefers a same-session
+Yahoo ownership snapshot and allows up to five calendar days back if needed. It records the date and age,
+rejects inconsistent share-derived market caps, and reports the first exclusion reason per ticker.
+Rank separately by 44 consecutive quarters (10-year CAGR) or 24 (5-year CAGR fallback), using the minimum
+gap across earnings and rate scenarios. Require positive latest TTM OCF, a median OCF/net income of at least 1
+across at least three of the last five aligned annual observations, positive prior TTM profit, profit growth
+below 50% YoY (a spike flag, not proof of a one-off), and revenue CAGR of at least 3% over the matching horizon.
+Report coverage by horizon and independently verify top rows, including split and share-class basis.

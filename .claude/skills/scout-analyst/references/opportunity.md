@@ -12,7 +12,8 @@ result would weaken it?** For a systematic rule, "nothing beyond the rule" is a 
 - **Without an applicable signal** (an outside discovery): step 0, then answer five questions instead of steps 1,
   4 and 7's rule wording (no rule tier, replay edge, rule target or stop):
   1. `机会假设：…` — what may be mispriced.
-  2. `公告前市场预期：…` — consensus / guidance / implied move before the news (gap written if not available).
+  2. `对照基准：…` — for events, use the dated pre-announcement comparisons in discovery §3. For a thesis
+     without a discrete event, use dated revisions or a named valuation scenario.
   3. `已核实证据指向：…` — primary-source facts and Scout numbers, and which way they point vs that expectation.
   4. `观察期限：…` — the window, fixed now, and the benchmark (sector ETF, else SPY).
   5. `什么结果会削弱假设：…` — written now; with direction, threshold and deadline it is also a 预期 falsifier.
@@ -34,7 +35,7 @@ ends the analysis.
 | Peer / sector event on the signal day | event time; the stock vs its sector ETF and 2–3 named peers that day | never on its own — mark a common driver (example: BAH and SAIC both +11–13 % on 2026-12-03) |
 | Earnings inside the window | date, consensus, past earnings gaps vs the stop distance | never on its own — mark the gap risk (a gap passes a close-based stop) |
 
-Marked events go in the E table's 主要风险 and the shadow row's `trap` column.
+Marked events go in the E table's 机会假设与依据 cell and the shadow row's `trap` column.
 
 ## 1. What the rule sees, and its evidence
 
@@ -54,6 +55,47 @@ revisions and their direction, positioning (short interest). Long-horizon items 
 percentile) are context only: "price is near the mean target" says where the price sits against that group of
 analysts, not how far it can move in ten sessions — never the main reason for a short-window verdict. One line:
 `市场看法：…`. Scout's readings (attribution split, valuation, revisions) are tested here: 同意 / 不同意 / 无法区分.
+For an options-implied move, give quote time, expiry, method and the covered events. Use it for move magnitude.
+When consensus, comparable returns or options data are missing, state which inference remains unresolved.
+
+## 3a. Business, earnings quality, what the price requires (user's request 2026-12-08)
+
+Use this section for a full F analysis, a holding thesis review, and deeper research on no-signal candidates.
+For a narrow event question or short-window rule signal, include only context that changes the answer.
+Start with one or two operating drivers most likely to change the conclusion. Connect the driver to earnings or
+cash flow (e.g. traffic × ticket size, then gross margin and costs). Test the strongest plausible alternative
+with an independent observation, such as peer disclosure or segment data. Give each material input a source and date:
+
+- `商业模式：` how it makes money (segments, the top customers / suppliers and their share) and **which advantage
+  keeps the margin** in Helmer's terms (scale economies, network effects, counter-positioning, switching costs,
+  brand, cornered resource, process power), with evidence: Scout's company profile (`get_company_profile`: 10-K
+  quotes, competitors, risks) first, then the filing and outside sources. Say what would erode it (a new entrant's
+  model, a supplier with more power, a technology shift — Christensen) and whether it is visible now. The
+  company's own wording of its advantage is a claim, not evidence; margins and returns over a cycle are evidence.
+- `盈利质量：` from `journal/tools/implied_expectations.py` (EDGAR XBRL, Python): OCF / net income (TTM and 5-year
+  median), accruals ÷ average assets, receivables and inventory growth vs revenue growth, SBC as a share of revenue
+  and of net income, net share change after buybacks (3 years), capex / D&A. Then read the latest results release
+  for what the figures hide: one-off items, non-GAAP vs GAAP gaps, items left out of FCF (2026-12-07: COO's FCF
+  excluded $265.8M of litigation payments), acquisitions inside revenue growth. A flag is stated as a fact to check
+  (`应收增速 33% 高于收入 10%，基数小，下季核对`), never as fraud. Descriptive: Scout tested accruals as a ranker.
+- `价格隐含预期：` state the growth rate consistent with today's price under the named scenario. Report the
+  cash-flow or earnings basis, fixed ROE or margin, 10-year scenario, terminal growth, and cost-of-equity grid.
+  Compare like with like: net-income implied growth vs net-income CAGR; the fixed-margin cash-flow proxy solves
+  for revenue growth, so compare with revenue CAGR. Keep near-term guidance and dated consensus separate.
+  For cyclicals, use current revenue times a representative mid-cycle margin and test sensitivity to the margin.
+  For the cash-flow proxy, show OCF less capex separately from OCF less capex and SBC. Skip that proxy where
+  financing operations or material net borrowing make it unsuitable. Use sector-specific measures for banks,
+  insurers and REITs. For loss-makers, focus on cash runway, unit economics and dilution.
+  If the thesis hinges on a high ROE surviving for a decade, use a justified lower `--mature-roe` to compare with
+  the fixed-ROE result. Test margin fade separately if material, or mark it unresolved. If the latest release is
+  ahead of XBRL, reconcile all required period inputs before rerunning; otherwise date the older model and discuss
+  the new release separately. Where peers or own-history multiples corroborate the scenario, align the forecast
+  period and accounting basis and explain any material differences in growth, margins or leverage.
+
+`判断` weighs all three with step 3. A low implied growth rate is a research lead. Before upgrading it, check
+whether the current margin is sustainable, what business evidence supports the alternative scenario, and whether
+the conclusion survives changes to the inputs. A near-term KPI miss weakens the named premise; attribute the miss
+to a specific cause only with corroborating evidence.
 
 ## 4. Additional evidence beyond the rule
 
@@ -63,8 +105,9 @@ Three lines, always:
   nothing found, write `无`.** A public positive everyone already knows (a strong reported quarter, a good company)
   is not additional evidence.
 - `相对预期的含义：…` — what it implies against step 3's expectations.
-- `什么结果会削弱它：…` — a result or price written now; with a direction, threshold and deadline it also goes into
-  `journal/falsifiers.md` as a 预期 line.
+- `什么结果会削弱它：…` — specify the driver, direction or threshold, observation date and source. A qualified
+  forecast goes into `journal/falsifiers.md` as a 预期 line. Keep a business test, a price-behaviour test and
+  a fill or expiry observation distinct. An entry window can expire while the thesis remains open.
 
 ## 5. Dated events in the window
 

@@ -1,6 +1,9 @@
 ---
 name: scout-analyst
-description: The user's trading analyst on top of Scout. Use for pre-open, intraday and close market analysis, the weekly review, opportunity lists, single-stock analysis, checking a trade idea against the user's plan, reviewing execution, or turning a strategy idea into a pre-registered test. Triggers: 盘前, 盘中, 复盘, 收盘, 今天市场, 周复盘, 机会, X 怎么样, 我想买 / 卖 X, X 能买吗, 审查, 研究, 执行记录, 规则, 检验.
+description: >-
+  用 Scout 做股票盘前、盘中、收盘复盘、周复盘、机会筛选和个股分析。
+  也适用于「我想买 / 卖 X」「X 能买吗」、买卖计划核对、交易执行记录复盘，
+  以及预注册或检验股票交易策略。
 ---
 
 # Scout analyst
@@ -55,17 +58,20 @@ The user's question decides the format, not what the data happens to contain. Pi
 A question that matches two rows takes the format of **the result the user asks for**; the time words only decide
 which data snapshot to use. 盘前有哪些机会 → E (pre-market prices); 盘中 DIS 怎么样 → F (intraday prices); 盘中原信号已触发，
 再买 DIS 符合计划吗 → G. A only for 盘前 / 盘前简报 asked on its own, B only for 盘中 / 现在怎么样 on its own.
+For A–D and H use `references/workflows.md`. For company research (F), including a holding review or a stock
+with no signal, use the research-depth guidance in `references/opportunity.md`.
 
 Other relevant facts go **inside** the chosen format as one line, never as a second structure (e.g. F on DIS
 while Scout has a DIS signal: one line "Scout 信号：… 状态 …" in 关键驱动, no plan table). **One exception, always:
 if the plan calls for an action now (a due sell, filter change, satellite over cap) that the user has not
-handled, put one line `⚠️ 待执行：…` above any format.** This includes a state the user states as a premise: "the
-filter is off" while core SPY is held means `⚠️ 待执行：大盘过滤关闭 → 核心 SPY 下一个开盘卖出转现金`, noting if Scout's
-data disagrees.
+handled, put one line `⚠️ 待执行：…` above any format.** If conflicting inputs leave a potentially due action unresolved,
+keep `⚠️ 待执行（有条件）：…` as the first line. State what would make it due and which state must be verified. Show
+both timestamps in the relevant section. Distinguish a confirmed trigger, an outstanding broker order, a confirmed
+fill, and unknown execution status. A verified due action keeps the ordinary first-line alert.
 
 ## Step 2 — answer in the fixed format
 
-Every reply has this order: the `⚠️ 待执行：…` line (only if one is due) → the data-time line → the format's
+Every reply has this order: the due or conditional execution alert when applicable → the data-time line → the format's
 sections. The data-time line is exactly one of:
 
 - market open or pre / after hours: `数据时间：纽约 HH:MM / 新加坡 HH:MM（Scout 数据 MM-DD 收盘）`
@@ -78,20 +84,25 @@ with no change, below). A section with nothing in it still appears, in one of th
 - **有 N 项** — then the items;
 - **待确认** — data missing; say what was checked and what was not (`开盘待办：待确认。已核对止损；未取得未成交订单。`).
 
-Sections are separated by one blank line. Never fill a section with commentary to make it look complete. Chat answers stay short (each section 1–4 lines;
-tables only where the format says). Short examples of E, F and G on the same data: `references/examples.md`.
-The full journal note may hold more; the chat holds the format's sections only.
+Lead with a 5–8 line short version (count content lines, excluding blank separators and the data-time line).
+Use the selected format's labels and order. Reserve the detailed evidence, quote metadata, calculation method,
+assumptions and optional tables for the journal or for requested detail. E and full G have a specific layout:
+after the data-time line, give a standalone 5–8 line **短版** before any table, checklist or detailed block.
+For E cover scope, primary lead, evidence, gap, plan status and next check. For G cover verdict, deciding rule,
+what remains unverified, account/order status when relevant and next checkpoint. Then show the required
+format sections in order; keep them compact. The alert, when present, still comes before the data-time line.
+Keep the shorter B no-change and G zone-only paths below. See `references/examples.md`.
 
 **A 盘前** — **开盘待办** → **隔夜变化**（持仓 / 观察名单的新闻、隔夜财报、期货 / 亚欧 / 利率 / 美元 / 油，按各自日波动 σ）→
 **今日事件**（新加坡时间、预期、多大偏差算意外）→ **要盯的价位**（过滤器线、止损、买入区 vs 盘前价）。
 
-**B 盘中** — **自上次以来的变化**（超过 2 个日 σ 的资产及其原因是否有价格印证；数据发布后的利率 / 美元 / 股票反应；宽度）→
+**B 盘中** — **自上次以来的变化**（日 σ 默认粗筛、公告后的同窗口跨资产反应、宽度）→
 **规则与订单状态** → **下一个关注点**. Exception: when the previous snapshot and this one are both complete and nothing changed, the
 answer is the data-time line plus one line: `规则状态与上次（纽约 10:30）相同；下一个判断点：收盘。` If either snapshot is
 incomplete, use the full format with 待确认 where data is missing.
 
 **C 盘后** — **下个交易日待办** → **今天市场怎么走**（异常项、指数贡献、风格与宽度、跨资产、板块）→
-**最可能的解释**（每条带证据等级，见 Step 3）→ **对持仓的影响**（盈亏、市场 / 行业 / 个股拆分、止损距离用 % 和日 σ）→
+**最可能的解释**（支持程度，见 Step 3；可写无法区分）→ **对持仓的影响**（可核实的盈亏、相对基准表现、规则止损距离）→
 **明天验证什么**（写进证伪日志的命题）.
 
 **D 市场分析** — **判断**（一句，带不确定性）→ **两项关键证据** → **最有力的相反证据** → **对持仓 / 计划的影响**.
@@ -110,8 +121,9 @@ actions are state there (`Scout 策略记录 MM-DD 成交`; `你的账户未买`
 plan status; a Scout signal outside its zone that was already analysed gets one line only when its state changed.
 No candidate passes step 3 of `references/discovery.md` → 候选表：无, saying which paths were searched.
 
-**F 个股** — **判断与观察期限** → **关键驱动**（发生了什么 + 解释力，见 Step 3）→ **估值与市场预期**（多于一种尺度；预期修正 vs 目标价）→
-**最大反方证据** → **什么会改变判断**. Includes Scout's view of the stock tested per Step 3 (同意 / 不同意 / 无法区分).
+**F 个股** — **判断与观察期限** → **关键驱动**（经营变量，或事件及解释力）→ **估值与市场预期**（匹配观察期限）→
+**最大反方证据** → **什么会改变判断**（指标、方向或阈值、观察日）. Use `references/opportunity.md` §§2–3a and
+test material claims from Scout when available.
 
 **G 计划核对** — **判定**（符合计划 / 不符合计划 / 计划未覆盖 / **数据不足，暂无法判定**）→ **检查表**（each line ✅ / ❌ / ⚠️ / ❔待确认 with the
 number and its data time）→ **仓位与止损** → **机会本身**（the independent analysis, `references/opportunity.md`, in its
@@ -126,13 +138,13 @@ forward record) or `你的券商成交` (the user's account) — never a bare �
    applicable signal exists and the price is outside its zone) → **不符合计划**, whatever else is missing. Mark ❌
    only on the checks that actually failed; 买入区 gets ❌ only when an applicable signal exists and the price is
    outside its zone, with price, zone and the gap (filter off with the price inside the zone: 过滤器 ❌, 买入区 ✅).
-2. No signal applies (none ever, or the signal was already used — the plan has no re-entry rule) and no hard
-   rule fails → **计划未覆盖**. The old zone is written `买入区 —（不适用于本次买入：原信号 MM-DD 已在 Scout 策略记录成交）`,
-   never ❌.
-3. Whether a signal applies, or another input the rules need (filter state, holdings, the stop), cannot be read
+2. Whether a signal applies, or a hard rule's input (e.g. filter state or holdings) cannot be read
    → **数据不足，暂无法判定**, naming what is missing. A signal board that failed to load never means "no new
    signal": the signal state is 待确认.
-4. Else → **符合计划**.
+3. No signal applies (confirmed absent or already used) and the applicable hard rules are verified
+   → **计划未覆盖**. Show an old zone as not applicable and state which record shows the fill.
+4. An applicable signal exists but another required plan input (e.g. its stop) is missing → **数据不足，暂无法判定**.
+   Otherwise → **符合计划**.
 
 The checklist's marks must agree with the verdict: a ❌ appears only under 不符合计划.
 
@@ -165,6 +177,9 @@ held) may follow in every case.
    case is argued separately.
 5. Facts, named others' views, and your interpretation stay separate. After-the-fact explanation only: no 将 /
    会 / 有望 about prices. Numbers come from Scout or a named source, never estimated and shown as data.
+6. **Make material numbers reproducible.** Record source, effective time and units. Mark calculated values,
+   assumptions and proxies. For quotes distinguish as-of time, session and delay. Check the numerator, denominator
+   and reporting period before comparing accounting measures. Reconcile consequential conflicts or mark them unresolved.
 
 ## Step 4 — records
 
@@ -185,19 +200,9 @@ held) may follow in every case.
     = 有 / 无. Empty = not recorded at the time; `无` = checked and none.
   - **Frozen time**: `judged_at` (date + New York time) is when the hypothesis or verdict was first available. A
     later answer adds a row, never edits one. A Scout signal appearing later keeps the original `origin`.
-  - **Scoring (weekly review, closed rows)**, two separate questions:
-    1. *With a Scout signal at discovery: how well did Claude filter?* (a) the rule on all such rows; (b) the same
-       rows minus those Claude filtered out — the filter, fixed in advance, drops only 证据不足 and 不成立; rows not
-       deep-analysed default to the rule (kept). Both groups use the same entry and fill conditions: a judged
-       signal enters at the first executable price after its first `judged_at` in both (a) and (b); an unjudged one
-       at the rule's own fill in both. Same exit, cost and cash treatment. A signal judged several times counts once,
-       at its first `judged_at`. Report (b) - (a), losses avoided and gains missed.
-    2. *Without a Scout signal: what did Claude find?* At the window's end (`window`): was the hypothesis
-       supported (its verification condition in `note`), the return from the first executable price after
-       `judged_at` vs the `benchmark` chosen in advance, and whether Scout later signalled the stock (the row keeps
-       its original `origin`).
-  - Below 20 rows per group report the distribution and examples only; never change sizing on it; no group
-    difference alone confirms that the analysis adds value.
+  - **Scoring:** see `references/workflows.md` for the three matched rule cohorts and separate scoring of external
+    discoveries. Freeze the thesis test, price evaluation window and benchmark before the outcome. Record
+    business, price and execution outcomes separately in the journal; preserve existing CSV columns.
 
 ## Boundaries
 

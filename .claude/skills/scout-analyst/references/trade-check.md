@@ -17,6 +17,17 @@ time; a missing input is ❔待确认, never assumed.
 - The stock's normal range (`norms`).
 - The rule's evidence (replay / gate / forward record, net of cost, vs same-day stocks and vs holding SPY) —
   a description of past signals, not of this one.
+- Entry timing, in the first plan, never only when the user asks (user's correction 2026-12-07, after ULTA was
+  bought at the top half of a breakout zone after a +6 % two-day move and the calmer option came only on the
+  second question): state where the live price sits in the zone, the move of the last 2–3 sessions in daily
+  sigmas, the distance to the 13-week / 52-week high and today's range; then give the options side by side —
+  enter now, wait for the close to hold the zone (a breakout zone's lower edge), wait for the pullback zone —
+  each with its trade-off, including a worse price, missed fill, or expired window. Show execution choices only
+  when the corresponding rule permits them. Among those choices, name the one that best fits the user's
+  preference for smaller drawdowns and explain its cost. Never write "在区间里就买" as the whole timing rule.
+  Waiting creates a fresh checklist at the actual execution time.
+  Show the bid–ask spread and order size relative to normal dollar volume if available. Compare adverse earnings
+  gaps with the planned stop distance, and report the combined exposure across related positions when it matters.
 
 ## Buy an ETF
 - Core or satellite: broad-market ETFs (`levels.CORE_TICKERS`) are core — no trailing stop, sold to cash at the

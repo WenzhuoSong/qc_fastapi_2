@@ -5,16 +5,28 @@
 0. **The user's state**: holdings, open orders, due sells, rule lines (filter bar, stops, buy zones), earnings of
    holdings / watchlist within 7 days.
 1. **Scout**: `daily` pack; pre-open `tool get_briefs '{"kind": "premarket"}'`; intraday `tool get_watchlist`.
-   Judge "unusual" by Scout's own daily sigmas and norms.
+   Default to Scout daily sigma as a rough intraday screen and label it `按日σ粗筛`. State the actual return
+   interval. If intraday significance could change the verdict, use IBKR historical minute bars to compare
+   the same session and clock window across comparable dates, subject to access and coverage. If minute bars
+   are unavailable, retain the rough screen and leave same-window historical significance unresolved. For
+   yields compare basis-point changes with basis-point history.
 2. **Live prices**: IBKR snapshot (check `top_status`) for indices, sector ETFs, holdings, watchlist, VIX;
-   yfinance as cross-check (flag differences > 0.2 %).
+   yfinance as cross-check. Compare the same instrument, timestamp, session, adjustment and quote type before
+   flagging a difference. State delayed or stale quotes and the close used for percentage moves.
 3. **Outside sources**: the specific catalyst (data release, company, commodity); open the page when a
    conclusion rests on it. Each fact with outlet, time, opened or not.
 4. **Integration**: every cause needs its market footprint; cross-asset consistency (stocks / bonds / credit /
    VIX / dollar, name contradictions); flow calendar before stories (month / quarter end, expiry, index changes);
    memory cards and open falsifiers; the plan.
 
-Weight: A = 0 + 1 + 2; B = 2 + 3 (0 for rule lines); C = all; D = 3 + 4; H = 1 + 4.
+Minimum layers by format: A 盘前 = 0 + 1 + 2; B 盘中 = 2 + 3 plus 0 for rule and order status;
+C 盘后 = 0–4; D 市场分析 = 3 + 4; H 周复盘 = 1 + 4. Add layers when the question calls for them.
+Keep these checks when a source fails and state the gap. A checks official sources for material scheduled events. D sets its
+observation horizon and benchmark before interpreting trends. In C name the weight/contribution basis for a
+cap-weighted index and the universe for breadth. A sector or market residual is unexplained by that benchmark;
+use independent evidence before attributing it to a company event. Label a simple return comparison as relative
+performance. For a formal event-adjusted return, estimate the baseline from a pre-event window and report the
+event window and benchmark.
 
 ## C 盘后 — full note `journal/YYYY-MM-DD.md`
 
@@ -28,16 +40,45 @@ Format A's sections plus 板块 and 本周重要事件 at pre-market prices.
 
 ## Event day — `journal/YYYY-MM-DD-<event>.md`
 
-Before: consensus, surprise threshold, prediction-market odds, options-implied move, past reactions, effect on
-holdings and open orders. After: actual vs consensus, reaction vs implied move (rates, dollar, stocks over the
-first 15–30 minutes; all three agreeing = accepted).
+Before: verify the release clock with the issuing body. Record the dated comparison and surprise threshold,
+and quote the exact contract or option horizon where used. For FOMC distinguish the current decision from the
+future path; for CPI distinguish headline/core and MoM/YoY. After: use the last reliable pre-release quote and
+same-window changes for the relevant rates, dollar and stocks. Separate initial reaction, subsequent commentary
+(e.g. the FOMC press conference), and the close if available. Describe contradictions, concurrent releases and
+reversals. Use 与此解释一致 / 解释力有限 / 无法区分. Cross-asset agreement supports the explanation and attribution
+strength depends on timing, competing news and the size of the observed surprise.
+
+Method references for deeper attribution: [MacKinlay on event windows and abnormal returns](https://www.bu.edu/econ/files/2011/01/MacKinlay-1996-Event-Studies-in-Economics-and-Finance.pdf)
+and [Gürkaynak, Sack and Swanson on policy decisions and paths](https://www.frbsf.org/wp-content/uploads/er2006.pdf#page=66).
 
 ## H 周复盘 — `journal/YYYY-MM-DD-weekly.md`
 
 Sections, in order: **执行**（signals executed on time / late / outstanding, rule breaks, judged by adherence not
 P&L）→ **本周市场**（the story from the daily notes, data vs forecasts）→ **板块** → **证伪记录**（预期 lines: hit
-rate with n; 解释 lines listed by outcome）→ **影子记录**（closed rows by verdict group vs SPY, n）→ **配置**（drift
+rate with n; 解释 lines listed by outcome）→ **影子记录**（matched comparisons below, with coverage）→ **配置**（drift
 from 75 / 25, distance to the filter bar, volatility regime）→ **下周日历**.
+
+For rule signals, use the same eligible cohort, including no-fills, identified by ticker, original rule and
+signal date. Use the first timestamped completed judgment for each signal. Compare:
+
+1. **A 原规则** — simulate the original rule at its normal execution time.
+2. **B 等待后执行** — on judged signals, start looking for executable entries only after that judgment.
+   Unjudged signals run under the original rule in all groups.
+3. **C 等待且筛选** — same as B, skipping only judgments of 证据不足 or 不成立 under the predeclared filter.
+
+Use the same original window, entry zone, cash/position rules, fill model, costs and exit logic for all groups.
+An expired or bypassed zone is no fill, and retains its cash. If prices, execution rules or timestamps are
+insufficient for matched replay, give coverage and mark the comparison unavailable. Report B−A (effect of
+waiting), C−B (effect of filtering), and C−A when evaluable. Include missed fills, costs, and gains missed versus
+losses avoided. Keep actual broker adherence separate from the shadow simulations.
+This comparison diagnoses the recorded workflow. Before treating it as a prospective policy, predeclare which
+signals get reviewed, the maximum wait, and the fallback when a review never arrives.
+
+For external discoveries report the predeclared business test, same-window total return versus the frozen
+benchmark from the first executable observation, and later Scout signal status. Group linked names by original
+catalyst and show both theme and ticker counts. Report pending, unscorable and closed counts separately. Below
+20 closed observations per group show distributions and examples. Any apparent edge remains exploratory until
+checked prospectively with enough independent events, regardless of the number of tickers.
 
 ## New strategy idea
 

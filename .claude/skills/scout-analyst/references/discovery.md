@@ -52,15 +52,21 @@ A stock enters the table only with three answers:
 
 A key input that the tools cannot get is written as the gap (`一致预期未取得`), never estimated.
 
-**Three expectations, kept apart** (never merged into "预期"): the company's own earlier guidance (from its previous
-release), the analysts' consensus before the announcement (dated, from a source that timestamps it), and the price
-reaction after it. A beat against one is not a beat against the others.
+**Three comparisons:** the company's own earlier guidance (previous release), analysts' consensus before the
+announcement (dated, with metric/period and GAAP or adjusted basis), and the observed price reaction after it
+(aligned window and benchmark). Show which comparison supports each claim. If decomposing full-year guidance
+requires allocating it to a quarter the company did not guide, label the allocation as a scenario and check if
+reasonable alternatives change the verdict. Avoid mechanically adding or subtracting per-share figures when
+weighted share counts differ materially; reconcile dollars or state the approximation.
 
 **One theme per event and hypothesis.** Stocks moved by the same event and tested by the same hypothesis (a peer's
 guidance lifting a group; a sector ETF and its sub-industry ETF) are one research theme, not several candidates:
 one table row for the theme, its stocks listed inside with each one's role, its own signal and its own dates
 (e.g. 政府 IT 服务：SAIC 经营证据 ｜ BAH 规则信号与入场窗口 ｜ CACI 公告前一天先动，检验时间线 ｜ LDOS 同业对照).
-Split a stock out only when it has evidence of its own. Reviews count themes and stocks separately, so one
+Split a stock out only when it has evidence of its own. Every stock named in a theme gets the step-0 event check
+of `references/opportunity.md` (a quick EDGAR look for 425 / DEFM14A / SC TO / 8-K 1.01 in the last 90 days): a
+pending deal target trades on its deal terms, not on the theme (2026-12-07: ZS, a CrowdStrike stock-deal target
+since 11-23, was first listed as an independent post-quantum name). Reviews count themes and stocks separately, so one
 industry story is never counted as several independent finds.
 
 ## 4. Research verdict and plan status, separately
@@ -114,12 +120,14 @@ step 0) stay listed with the event in 机会假设与依据.
 | Claim | Source that settles it |
 |---|---|
 | what changed (guidance, margin, contract) and by how much | the company's filings, this one and the previous one |
-| what the market expected before the news | a dated pre-announcement consensus, options-implied move |
+| what analysts expected before the news | a dated, comparable pre-announcement consensus |
+| how large a move options priced | pre-event option quotes with a named expiry and estimation method |
 | how much the stock moved vs peers and its sector | Scout bars, daily sigmas, norms |
 | why it moved | the event's timing vs the move, peers the same day; a report is a lead until its footprint is checked |
 
-An opened 8-K proves what changed, not that the market underpriced it: "mispriced" needs the second and third rows
-as well.
+An opened 8-K verifies what the company disclosed. An expectations gap requires a credible expectation
+comparison and price context. When consensus is missing or the benchmark is weak, keep the claim as a lead
+unless another verified comparison supports it. An implied move is a magnitude comparison.
 
 **Finish the deciding check on the first candidate before answering.** For the candidate ranked first, do the one
 check most likely to change its verdict that can be done now with the tools at hand (e.g. from two releases: how
@@ -132,4 +140,5 @@ not be settled now. Under the table one line: `先查 X：…`.
 Every table row goes into `journal/shadow.csv` (SKILL.md Step 4) with `origin` and `scout_signal_at_discovery`;
 a theme gets one row per stock, all with the same `catalyst` (`主题:<名称>`), so scoring can count it once.
 An outside discovery also needs, frozen at `judged_at`: the hypothesis, the observation window, the benchmark
-chosen in advance (sector ETF, else SPY) and the verification condition (`note`).
+chosen in advance (sector ETF, else SPY) and the verification condition (`note`). Identify separately which
+condition tests the business and which tests price behaviour or whether an order could fill (opportunity §4).
