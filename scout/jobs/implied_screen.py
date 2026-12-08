@@ -2,7 +2,10 @@
 
     railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/implied_screen.py [r]
 
-Screen non-financial, non-real-estate stocks with at least 24 aligned consecutive quarters and a recent ownership snapshot.
+Screen non-financial, non-real-estate stocks with at least 24 aligned consecutive quarters. Market value = Scout close x
+Yahoo's shares outstanding when an ownership snapshot within 5 days agrees with Yahoo's market value; otherwise the
+filed diluted share count (median of the last three periods, moved onto today's split basis with Yahoo's split
+history) x the split-only close, kept only when it agrees with the latest quarter's net income / diluted EPS.
 Calculate the growth the close implies at the base cost of equity (default 9%) and +/- 1 percentage point,
 using trailing earnings and current revenue times the five-year median net margin. Rank by the smallest
 historical earnings-growth gap across the scenarios within separate five- and ten-year groups. A research lead list, never a
@@ -16,14 +19,14 @@ import math
 import statistics
 import sys
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from scout.jobs import implied_expectations as ie  # noqa: E402
 
 from scout import db  # noqa: E402
 
-from scout.valuation import CHECK, FRESH  # noqa: E402
+from scout.valuation import CHECK, FRESH, as_of, shares, split_factor, versions  # noqa: E402
 
 METRICS = ["revenue", "net_income", "operating_cash_flow", "equity"]
 SNAPSHOT_MAX_AGE_DAYS = 5
@@ -38,6 +41,51 @@ def trailing_at(rows: dict, ends: list, back: int = 0) -> float | None:
 
 def consecutive(rows: list[dict]) -> bool:
     return all(abs((b["period_start"] - a["period_end"]).days) <= 1 for a, b in zip(rows, rows[1:]))
+
+
+async def share_inputs(tickers: list[str]):
+    """Filed net income / diluted shares / diluted EPS and Yahoo's split-only closes with split dates."""
+    from scout.data.yahoo import unadjusted_closes
+
+    rows = await db.fetch_all(
+        "SELECT ticker, metric, period_start, period_end, filed, value FROM scout.financials "
+        "WHERE ticker = ANY(:t) AND metric IN ('net_income', 'shares_diluted', 'eps_diluted') "
+        "AND period_end >= current_date - 1100", {"t": tickers})
+    split_closes, splits = await unadjusted_closes(tickers, date.today() - timedelta(days=800))
+    return versions([dict(r) for r in rows]), split_closes, splits
+
+
+def filed_market_cap(t: str, fin: dict, split_closes, splits: dict, pdate: date):
+    """(market value, basis fields) from the filed diluted share count, or the exclusion reason."""
+    if split_closes is None or t not in split_closes.columns:
+        return "no_snapshot_and_no_yahoo_split_history"
+    series = split_closes[t].dropna()
+    series = series[[d <= pdate for d in series.index]]
+    if series.empty or (pdate - series.index[-1]).days > 5:
+        return "no_snapshot_and_no_recent_split_only_close"
+    n = shares(fin.get((t, "shares_diluted"), []), splits.get(t, []), pdate)
+    if not n or n <= 0:
+        return "no_snapshot_and_no_filed_diluted_shares"
+    # Latest quarter with both figures (Q4 EPS is often only in the annual report): its NI / diluted EPS is the
+    # filer's own share count, moved onto today's split basis like `n`.
+    ni_q = {end: val for end, sp, val, _ in as_of(fin.get((t, "net_income"), []), pdate) if sp == "quarter"}
+    check = None
+    for end, sp, eps, filed in reversed(as_of(fin.get((t, "eps_diluted"), []), pdate)):
+        if sp == "quarter" and end in ni_q and abs(eps) >= 0.1 and (ni_q[end] > 0) == (eps > 0):
+            check = (end, ni_q[end] / eps * split_factor(splits.get(t, []), filed))
+            break
+    if check is None or (pdate - check[0]).days > FRESH["quarter"]:
+        return "no_snapshot_and_share_check_unavailable"
+    implied = check[1]
+    if not CHECK[0] <= n / implied <= CHECK[1]:
+        return "no_snapshot_and_shares_disagree_with_ni_over_eps"
+    split_close = float(series.iloc[-1])
+    return split_close * n, {
+        "market_cap_basis": "filed diluted shares (median of 3 periods, split-adjusted) x Yahoo split-only close",
+        "split_only_close": round(split_close, 2), "split_only_close_date": str(series.index[-1]),
+        "shares_vs_ni_over_eps": round(n / implied, 3), "share_check_quarter": str(check[0]),
+        "yahoo_splits_in_window": [[str(d), r] for d, r in splits.get(t, [])],
+    }
 
 
 async def main(base_rate: float) -> None:
@@ -68,6 +116,10 @@ async def main(base_rate: float) -> None:
            WHERE kind = 'ownership' AND ticker = ANY(:t) AND asof >= current_date - 15
            ORDER BY ticker, asof DESC""", {"t": pool}):
         ownership[row["ticker"]].append(row)
+
+    fallback = sorted(t for t in closes if not any(
+        0 <= (closes[t][1] - row["asof"]).days <= SNAPSHOT_MAX_AGE_DAYS for row in ownership[t]))
+    fin, split_closes, splits = await share_inputs(fallback) if fallback else ({}, None, {})
 
     data: dict = defaultdict(lambda: defaultdict(list))
     for r in rows:
@@ -141,21 +193,22 @@ async def main(base_rate: float) -> None:
             continue
         snapshot = next((row for row in ownership[t]
                          if 0 <= (pdate - row["asof"]).days <= SNAPSHOT_MAX_AGE_DAYS
-                         and (payload := row["payload"] or {}).get("sharesOutstanding", 0)
-                         and payload.get("marketCap", 0)), None)
-        if snapshot is None:
-            excluded[t] = "no_usable_ownership_snapshot_within_5_days"
-            continue
-        snap = snapshot["payload"]
-        shares, reported_cap = snap.get("sharesOutstanding"), snap.get("marketCap")
-        if not shares or not reported_cap or shares <= 0 or reported_cap <= 0:
-            excluded[t] = "invalid_ownership_snapshot"
-            continue
-        mcap = price * shares
-        if not CHECK[0] <= mcap / reported_cap <= CHECK[1]:
-            excluded[t] = "market_cap_mismatch"
-            continue
-
+                         and (payload := row["payload"] or {}).get("sharesOutstanding", 0) > 0
+                         and payload.get("marketCap", 0) > 0
+                         and CHECK[0] <= price * payload["sharesOutstanding"] / payload["marketCap"] <= CHECK[1]), None)
+        if snapshot is not None:
+            mcap = price * snapshot["payload"]["sharesOutstanding"]
+            basis = {"market_cap_basis": "Yahoo snapshot shares outstanding x Scout close",
+                     "ownership_asof": str(snapshot["asof"]), "ownership_age_days": (pdate - snapshot["asof"]).days}
+        else:
+            if ownership[t] and t not in fallback:
+                excluded[t] = "ownership_snapshot_market_cap_mismatch"
+                continue
+            filed = filed_market_cap(t, fin, split_closes, splits, pdate)
+            if isinstance(filed, str):
+                excluded[t] = filed
+                continue
+            mcap, basis = filed
         def cagr(h, y):
             return (h[0] / h[y]) ** (1 / y) - 1 if y < len(h) and h[y] > 0 and h[0] > 0 else None
 
@@ -183,9 +236,7 @@ async def main(base_rate: float) -> None:
             "g_required_ttm": None if g_ttm is None else round(g_ttm, 3),
             "g_required_normalized": normal_grid[1],
             "g_ttm_grid": ttm_grid, "g_normalized_grid": normal_grid,
-            "market_cap_basis": "Yahoo snapshot shares outstanding x Scout close",
-            "ownership_asof": str(snapshot["asof"]),
-            "ownership_age_days": (pdate - snapshot["asof"]).days,
+            **basis,
             "history_years": horizon,
             "ni_cagr_10y": None if ni10 is None else round(ni10, 3),
             "ni_cagr_5y": None if cagr(ni_hist, 5) is None else round(cagr(ni_hist, 5), 3),
@@ -205,6 +256,7 @@ async def main(base_rate: float) -> None:
     path.write_text(json.dumps({
         "r": base_rate, "rates": rates, "n": len(out), "pool": len(pool), "rows": out,
         "eligible_by_history_years": dict(Counter(row["history_years"] for row in out)),
+        "market_cap_basis_counts": dict(Counter(row["market_cap_basis"] for row in out)),
         "excluded": excluded, "exclusion_counts": dict(Counter(excluded.values())),
     }, ensure_ascii=False, indent=1))
     print(path, len(out), "of", len(pool))

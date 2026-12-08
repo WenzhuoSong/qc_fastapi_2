@@ -36,9 +36,12 @@ flow to market cap. Use `--mature-roe 0.15` (an example, not a default) to add a
 to a justified lower terminal ROE. Missing or misaligned SBC data is called out explicitly. For growth, `n/a`
 means unsuitable inputs or no unique solution found in the search range.
 
-`scout/jobs/implied_screen.py [r]` uses filings dated before the price session. It prefers a same-session
-Yahoo ownership snapshot and allows up to five calendar days back if needed. It records the date and age,
-rejects inconsistent share-derived market caps, and reports the first exclusion reason per ticker.
+`scout/jobs/implied_screen.py [r]` uses filings dated before the price session. Market value: a Yahoo
+ownership snapshot up to five calendar days old that agrees with Yahoo's market value, else the filed diluted
+share count (median of three periods, moved onto today's split basis with Yahoo's split history) × the
+split-only close, kept only when it agrees with the latest quarter's net income ÷ diluted EPS. Each row records
+its `market_cap_basis` (and the check ratio); the output counts rows per basis and the first exclusion reason
+per ticker.
 Rank separately by 44 consecutive quarters (10-year CAGR) or 24 (5-year CAGR fallback), using the minimum
 gap across earnings and rate scenarios. Require positive latest TTM OCF, a median OCF/net income of at least 1
 across at least three of the last five aligned annual observations, positive prior TTM profit, profit growth
