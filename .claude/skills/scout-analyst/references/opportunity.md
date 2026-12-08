@@ -72,7 +72,7 @@ with an independent observation, such as peer disclosure or segment data. Give e
   quotes, competitors, risks) first, then the filing and outside sources. Say what would erode it (a new entrant's
   model, a supplier with more power, a technology shift — Christensen) and whether it is visible now. The
   company's own wording of its advantage is a claim, not evidence; margins and returns over a cycle are evidence.
-- `盈利质量：` from `journal/tools/implied_expectations.py` (EDGAR XBRL, Python): OCF / net income (TTM and 5-year
+- `盈利质量：` from `scout/jobs/implied_expectations.py` (EDGAR XBRL, Python): OCF / net income (TTM and 5-year
   median), accruals ÷ average assets, receivables and inventory growth vs revenue growth, SBC as a share of revenue
   and of net income, net share change after buybacks (3 years), capex / D&A. Then read the latest results release
   for what the figures hide: one-off items, non-GAAP vs GAAP gaps, items left out of FCF (2026-12-07: COO's FCF

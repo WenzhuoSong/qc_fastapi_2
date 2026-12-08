@@ -24,8 +24,8 @@ recomputation on Yahoo data: label it so, and never call a hit a Scout signal. T
 ## Implied expectations and earnings quality (USD US-GAAP filers)
 
 ```bash
-.venv/bin/python journal/tools/implied_expectations.py ULTA 673          # price = the live price you quote
-.venv/bin/python journal/tools/implied_expectations.py DE 648 --no-fcf   # finance arm: equity model only
+.venv/bin/python -m scout.jobs.implied_expectations ULTA 673          # price = the live price you quote
+.venv/bin/python -m scout.jobs.implied_expectations DE 648 --no-fcf   # finance arm: equity model only
 ```
 
 SEC Company Facts supplies financials through the latest usable 10-K or 10-Q. Verify the cover-page share count
@@ -36,7 +36,7 @@ flow to market cap. Use `--mature-roe 0.15` (an example, not a default) to add a
 to a justified lower terminal ROE. Missing or misaligned SBC data is called out explicitly. For growth, `n/a`
 means unsuitable inputs or no unique solution found in the search range.
 
-`journal/tools/implied_screen.py [r]` uses filings dated before the price session. It prefers a same-session
+`scout/jobs/implied_screen.py [r]` uses filings dated before the price session. It prefers a same-session
 Yahoo ownership snapshot and allows up to five calendar days back if needed. It records the date and age,
 rejects inconsistent share-derived market caps, and reports the first exclusion reason per ticker.
 Rank separately by 44 consecutive quarters (10-year CAGR) or 24 (5-year CAGR fallback), using the minimum
