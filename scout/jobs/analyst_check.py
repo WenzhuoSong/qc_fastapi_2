@@ -9,13 +9,18 @@ Formats A-H as in `.claude/skills/scout-analyst/SKILL.md`. For notes appended to
 line per required step (✅ / ❌ with what is missing) and exits 1 when any step fails. Structural only: it checks
 that each required step is present in the note, never whether the analysis is right. Reads the note,
 `journal/shadow.csv` and `journal/falsifiers.md`; writes nothing. No database, no network.
+
+`--hook` is the Claude Code Stop hook (`.claude/settings.json`): it reads the hook input on stdin, and when the
+answer has a data-time line it requires `skill 核对：<格式> <笔记> …` and a passing check (exit 2 blocks the answer).
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -249,7 +254,77 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
     return items
 
 
+GATE = re.compile(r"skill 核对：\s*([A-H])\s+(\S+\.md)(?:\s+--section\s+[\"“]?([^\"”\s]+)[\"”]?)?")
+MAX_BLOCKS = 3      # consecutive blocks per session before the hook lets the answer through (no endless loop)
+
+
+def turn_text(transcript: Path) -> str:
+    """The assistant's text since the last real user message (tool results do not count as user messages)."""
+    texts: list[str] = []
+    for line in transcript.read_text(encoding="utf-8").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        content = (e.get("message") or {}).get("content")
+        if e.get("type") == "user":
+            real = isinstance(content, str) or (isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "text" for b in content))
+            if real:
+                texts = []
+        elif e.get("type") == "assistant" and isinstance(content, list):
+            texts += [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    return "\n".join(texts)
+
+
+def gate(answer: str) -> str | None:
+    """None when the answer may go out; otherwise the reason to send back. Only answers with a data-time line
+    (every A-H format has one) are gated; they must end with `skill 核对：<格式> <笔记> …` and pass the check, or name
+    each failed step as 未做（原因）."""
+    if "数据时间：" not in answer:
+        return None
+    m = GATE.search(answer)
+    if not m:
+        return ("这是 scout-analyst 格式的回答（有数据时间行），按 SKILL.md Step 5：先把笔记写进 journal/，运行 "
+                "`.venv/bin/python -m scout.jobs.analyst_check <格式> <笔记> [--section HH:MM]`，"
+                "回答最后一行写 `skill 核对：<格式> <笔记路径> [--section HH:MM] N/N 通过`。")
+    fmt, note, start = m.group(1), Path(m.group(2)), m.group(3)
+    if not note.exists():
+        return f"skill 核对行里的笔记 {note} 不存在；先写笔记再检查。"
+    items = run(fmt, note, start, None)
+    failed = [i for i in items if not i.ok]
+    if len(failed) <= answer.count("未做（"):
+        return None
+    lines = "\n".join(f"❌ {i.name}" + (f"：{i.detail}" if i.detail else "") for i in failed)
+    return (f"analyst_check {fmt} {note} 未通过（{len(items) - len(failed)}/{len(items)}）：\n{lines}\n"
+            "补齐笔记后重跑，或在回答里对每个 ❌ 写「未做（原因）」。")
+
+
+def hook_main(stdin: str) -> int:
+    """Claude Code Stop hook: exit 2 with the reason on stderr blocks the answer and sends the reason back."""
+    try:
+        data = json.loads(stdin or "{}")
+        reason = gate(turn_text(Path(data["transcript_path"])))
+        counter = Path(tempfile.gettempdir()) / f"analyst_gate_{data.get('session_id', 'x')}"
+        if reason is None:
+            counter.unlink(missing_ok=True)
+            return 0
+        n = int(counter.read_text()) + 1 if counter.exists() else 1
+        if n > MAX_BLOCKS:
+            counter.unlink(missing_ok=True)
+            return 0
+        counter.write_text(str(n))
+        print(reason, file=sys.stderr)
+        return 2
+    except Exception as exc:  # never lock the session because the gate itself broke
+        print(f"analyst gate skipped: {exc}", file=sys.stderr)
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--hook"]:
+        return hook_main(sys.stdin.read())
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("format", choices=sorted(SECTIONS))
     ap.add_argument("note", type=Path)

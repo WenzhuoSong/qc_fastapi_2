@@ -102,5 +102,58 @@ class AnalystCheckTests(unittest.TestCase):
         self.assertEqual(self.failed(ok), [])
 
 
+class AnalystGateTests(unittest.TestCase):
+    def transcript(self, d: Path, answer: str) -> Path:
+        import json
+        t = d / "t.jsonl"
+        rows = [
+            {"type": "user", "message": {"content": [{"type": "text", "text": "机会报告"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}},
+        ]
+        t.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+        return t
+
+    def hook(self, answer: str, note: str | None = E_NOTE, session: str = "s1") -> tuple[int, str]:
+        import io
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            j = Path(d)
+            (j / "shadow.csv").write_text(SHADOW, encoding="utf-8")
+            (j / "falsifiers.md").write_text("", encoding="utf-8")
+            if note is not None:
+                (j / "2026-12-09-intraday.md").write_text(note, encoding="utf-8")
+            answer = answer.replace("NOTE", str(j / "2026-12-09-intraday.md"))
+            stdin = json.dumps({"transcript_path": str(self.transcript(j, answer)), "session_id": session + d[-6:]})
+            err = io.StringIO()
+            with mock.patch.object(ac, "JOURNAL", j), mock.patch("sys.stderr", err):
+                return ac.hook_main(stdin), err.getvalue()
+
+    def test_non_analyst_answer_passes(self):
+        self.assertEqual(self.hook("已提交。")[0], 0)
+
+    def test_analyst_answer_without_gate_line_is_blocked(self):
+        code, err = self.hook("数据时间：纽约 10:31 / 新加坡 23:31\n短版……")
+        self.assertEqual(code, 2)
+        self.assertIn("skill 核对", err)
+
+    def test_passing_note_lets_answer_through(self):
+        self.assertEqual(self.hook("数据时间：纽约 10:31 / 新加坡 23:31\n…\nskill 核对：E NOTE 37/37 通过")[0], 0)
+
+    def test_failing_note_blocks_unless_each_failure_is_named(self):
+        bad = E_NOTE.replace("  - 产业：Petco。\n", "")
+        code, err = self.hook("数据时间：纽约 10:31 / 新加坡 23:31\nskill 核对：E NOTE", note=bad)
+        self.assertEqual(code, 2)
+        self.assertIn("CHWY：市场 / 新闻 / 产业 / 判断", err)
+        ok = self.hook("数据时间：纽约 10:31 / 新加坡 23:31\n未做（产业：没有同行数据）\nskill 核对：E NOTE", note=bad)
+        self.assertEqual(ok[0], 0)
+
+    def test_broken_input_never_blocks(self):
+        import io
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(ac.hook_main("not json"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
