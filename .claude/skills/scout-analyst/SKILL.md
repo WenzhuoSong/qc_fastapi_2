@@ -204,6 +204,25 @@ held) may follow in every case.
     discoveries. Freeze the thesis test, price evaluation window and benchmark before the outcome. Record
     business, price and execution outcomes separately in the journal; preserve existing CSV columns.
 
+## Step 5 — the gate before every answer (user's decision 2026-12-09)
+
+Every answer in a format A–H goes through these steps, in this order; none is skipped because the question
+looks small:
+
+1. **Route**: name the format (Step 1) and open its reference file now (`workflows.md` for A–D and H,
+   `discovery.md` for E, `opportunity.md` for F and G's 机会本身, `trade-check.md` for G).
+2. **Gather**: every data step that format lists (E: Scout + EDGAR + `implied_screen` paths; F / deep E rows:
+   §3a with `implied_expectations`; G: `check_trade_idea`). A step that failed is retried once, then written as
+   待确认 with what was tried.
+3. **Write the note first** (Step 4 file rules) with the format's exact labels — the E table and per-candidate
+   blocks go into the note, not only the chat — and the shadow / falsifier rows it requires.
+4. **Check**: `.venv/bin/python -m scout.jobs.analyst_check <A–H> <note> [--section "HH:MM"]`. Fix every ❌ and
+   rerun; a step that truly cannot be done stays ❌ and is named in the answer as `未做（原因）`.
+5. **Answer** from the checked note, ending with one line: `skill 核对：N/N 通过` (or the ❌ items as 未做（原因）).
+
+The check is structural (are the steps there), not a judgement of the analysis. When the user asks
+"哪些步骤没做", rerun it and answer from its output.
+
 ## Boundaries
 
 - Production: reads through `prod_read` only. Any write (settings, a trade, a Telegram message, a deploy, a

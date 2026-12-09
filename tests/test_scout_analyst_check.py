@@ -1,0 +1,106 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scout.jobs import analyst_check as ac
+
+E_NOTE = """# 盘中 2026-12-09
+
+## 10:31（纽约）问题：机会
+
+数据时间：纽约 10:31 / 新加坡 23:31（Scout 数据 12-08 收盘）
+
+**范围**
+- Scout：信号看板、财报反应筛选。
+- 外部：EDGAR 8-K ｜ 12-08 16:52 至 12-09 09:17 ｜ 新线索 1 条
+- 外部：implied_screen ｜ 12-09 ｜ 新线索 1 条
+- 每日候选（只当背景）：SAIC。
+
+**候选表**
+| 标的 | 发现来源 | 机会假设与依据 | 研究判断 | 计划状态 | 下一步核查 |
+|---|---|---|---|---|---|
+| CHWY 25.92 | EDGAR | 份额 | 偏正面：已定价｜保留 | 计划未覆盖 | 回购原文 |
+| NDAQ 116.16 | Scout | 规则信号 | 状态没变｜线索 | 高于买入区 1.6% | 等回到区间 |
+
+**逐个分析**
+- CHWY
+  - 市场：+26%。
+  - 新闻：8-K。
+  - 产业：Petco。
+  - 商业模式：订阅。盈利质量：SBC。价格隐含：12.5%。
+  - 判断：保留。
+- NDAQ：状态没变。
+
+**最值得先查的一项**
+先查 CHWY：已做。市场看法：… 额外依据：有。什么结果会削弱它：Q4 < 35.2 亿。
+
+来源：https://www.sec.gov/
+"""
+
+SHADOW = "date,judged_at,ticker,origin,scout_signal_at_discovery,rule,signal_date,zone,stop,target,depth,verdict\n" \
+         "2026-12-09,,CHWY,EDGAR,无,,,,,,深评,保留\n2026-12-09,,NDAQ,Scout,有,,,,,,初筛,线索\n"
+
+
+class AnalystCheckTests(unittest.TestCase):
+    def run_check(self, fmt: str, note: str, name: str, shadow: str = SHADOW, falsifiers: str = "") -> list:
+        with tempfile.TemporaryDirectory() as d:
+            j = Path(d)
+            (j / "shadow.csv").write_text(shadow, encoding="utf-8")
+            (j / "falsifiers.md").write_text(falsifiers, encoding="utf-8")
+            p = j / name
+            p.write_text(note, encoding="utf-8")
+            with mock.patch.object(ac, "JOURNAL", j):
+                return ac.run(fmt, p, None, None)
+
+    def failed(self, items) -> list[str]:
+        return [i.name for i in items if not i.ok]
+
+    def test_complete_e_note_passes(self):
+        self.assertEqual(self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")), [])
+
+    def test_e_without_valuation_path_fails(self):
+        note = E_NOTE.replace("- 外部：implied_screen ｜ 12-09 ｜ 新线索 1 条\n", "")
+        self.assertIn("范围：价格隐含增速筛选作为一条路径", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
+
+    def test_deep_candidate_without_3a_fails(self):
+        note = E_NOTE.replace("  - 商业模式：订阅。盈利质量：SBC。价格隐含：12.5%。\n", "")
+        failed = self.failed(self.run_check("E", note, "2026-12-09-intraday.md"))
+        self.assertTrue(any("§3a" in f for f in failed))
+
+    def test_missing_industry_angle_and_shadow_row_fail(self):
+        note = E_NOTE.replace("  - 产业：Petco。\n", "")
+        shadow = SHADOW.splitlines()[0] + "\n" + SHADOW.splitlines()[2] + "\n"
+        failed = self.failed(self.run_check("E", note, "2026-12-09-intraday.md", shadow=shadow))
+        self.assertIn("CHWY：市场 / 新闻 / 产业 / 判断", failed)
+        self.assertIn("CHWY：shadow.csv 有今天的记录", failed)
+
+    def test_only_last_intraday_section_is_checked(self):
+        note = E_NOTE + "\n## 11:00（纽约）问题：别的\n\n数据时间：纽约 11:00 / 新加坡 00:00\n"
+        self.assertIn("段落「范围」", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
+
+    def test_empty_table_does_not_pass_first_check(self):
+        note = E_NOTE.split("**候选表**")[0] + "**最值得先查的一项**\n先查：无\n"
+        failed = self.failed(self.run_check("E", note, "2026-12-09-intraday.md"))
+        self.assertTrue(any(f.startswith("先查：排第一的") for f in failed))
+
+    def test_g_order_and_cross_mark_rule(self):
+        g = ("数据时间：纽约 10:00 / 新加坡 23:00\n**判定**：计划未覆盖\n**检查表**\n"
+             "- 信号 ✅\n- 大盘过滤 ✅\n- 卫星仓 ✅\n- 单只上限 ✅\n- 风险档位 ✅\n- 冷却期 ✅\n- 财报 ✅\n"
+             "- 你的券商持仓 ✅\n- 美元可用现金 ❔待确认\n**仓位与止损**：本次买入无对应规则仓位\n"
+             "**机会本身**：保留 — 理由；额外依据：无；窗口内事件：无\n来源：Scout\n")
+        self.assertEqual(self.failed(self.run_check("G", g, "2026-12-09-CHWY.md")), [])
+        bad = g.replace("- 冷却期 ✅\n", "").replace("- 财报 ✅\n", "- 财报 ✅\n- 冷却期 ✅\n").replace("- 大盘过滤 ✅", "- 大盘过滤 ❌")
+        failed = self.failed(self.run_check("G", bad, "2026-12-09-CHWY.md"))
+        self.assertIn("检查表：顺序", failed)
+        self.assertIn("只有「不符合计划」才有 ❌", failed)
+
+    def test_c_needs_todays_falsifier(self):
+        c = "数据时间：纽约 16:30 / 新加坡 05:30\n" + "\n".join(f"**{s}**：x" for s in ac.SECTIONS["C"]) + "\n来源：Scout\n"
+        self.assertIn("falsifiers.md 有今天写的命题", self.failed(self.run_check("C", c, "2026-12-09.md")))
+        ok = self.run_check("C", c, "2026-12-09.md", falsifiers="| 12-09 | 解释 | 条件 | 12-10 | 开着 | |\n")
+        self.assertEqual(self.failed(ok), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

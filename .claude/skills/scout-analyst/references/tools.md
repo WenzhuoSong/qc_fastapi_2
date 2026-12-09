@@ -47,3 +47,8 @@ gap across earnings and rate scenarios. Require positive latest TTM OCF, a media
 across at least three of the last five aligned annual observations, positive prior TTM profit, profit growth
 below 50% YoY (a spike flag, not proof of a one-off), and revenue CAGR of at least 3% over the matching horizon.
 Report coverage by horizon and independently verify top rows, including split and share-class basis.
+
+`scout/jobs/analyst_check.py <A–H> <note> [--section HH:MM]` checks a note against the format's required steps
+(labels in order, the E table columns, 市场 / 新闻 / 产业 / 判断 per candidate, §3a on 深评 rows, the valuation path,
+the 先查 line, today's shadow rows; G's nine check lines and verdict-consistent marks; C's falsifier row). Exit 1
+when anything is missing. Structural only; it never judges the analysis. No database or network.

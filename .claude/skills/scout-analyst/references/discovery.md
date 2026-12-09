@@ -19,6 +19,7 @@ propagation hints (`get_propagation`), the day's market read (unusual sectors / 
 | Index and structure | index provider / exchange notices | adds / deletes, spin-offs, tender offers (record as events; forced flows) |
 | Insider buying | Scout insider data (Form 4, open-market, officers / directors) | clusters |
 | Data and policy | the day's macro release or ruling vs a sector's sensitivity (Scout `get_industry_kpis`) | a sector most exposed to a surprise |
+| Valuation (every general query) | `scout/jobs/implied_screen.py` latest output (`journal/data/implied_screen_<date>.json`): rows with an event this week (earnings, guidance, investor day) first | the price implies growth far below the company's record; then test whether the current margin can hold (opportunity §3a) |
 
 Hot news, top-gainer lists and stale targets alone are leads, not candidates.
 
