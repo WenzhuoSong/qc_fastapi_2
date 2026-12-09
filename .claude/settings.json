@@ -1,0 +1,1 @@
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cd \"$CLAUDE_PROJECT_DIR\" && .venv/bin/python -m scout.jobs.analyst_check --hook","timeout":30}]}]}}
