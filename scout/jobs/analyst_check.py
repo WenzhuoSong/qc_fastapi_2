@@ -113,10 +113,13 @@ def plan_shares(text: str) -> tuple[int | None, str]:
                 caps.append(value)
             else:
                 bad.append(line.strip()[:30] or "（空）")
-        elif value is not None and not PENDING.search(line):
-            broker.append(value)
+        else:           # 实际可下单股数: exactly 「N 股」 (checked against the cap) or pending only (待确认（需现金 ≥ $X）)
+            if value is not None and not PENDING.search(line):
+                broker.append(value)
+            elif not (value is None and PENDING.match(clause) and not re.search(r"\d\s*股", clause)):
+                bad.append(f"实际可下单股数：{line.strip()[:30] or '（空）'}（只能写「N 股」或「待确认（…）」）")
     if bad:
-        return None, "计划仓位上限不是确定的股数：" + "；".join(bad)
+        return None, "股数字段不是确定的股数：" + "；".join(bad)
     if not caps:
         return None, "没有「计划仓位上限：N 股」"
     if len(set(caps)) > 1:
@@ -756,13 +759,9 @@ def run_keys(note: Path, start: str | None) -> list[str]:
 
 
 def w_answer_run(answer: str, given: str | None) -> str:
-    """The watch-update run an answer is about: the gate line's `--run`; else a run id the answer names that froze a
-    list; else none (the answer is refused, and no run is checked or closed on its behalf)."""
-    if given:
-        return given
-    planned = {e["run_id"] for e in rec.events() if e.get("op") == "watch.plan"}
-    named = [r for r in RUN_ID_ANY.findall(answer) if r in planned]
-    return named[-1] if named else ""                   # never inferred from other runs' state
+    """The watch-update run an answer is about: the gate line's `--run`, else none (the answer is refused, and no
+    run is checked or closed on its behalf)."""
+    return given or ""          # only the gate line's --run: never a run id found elsewhere in the answer
 
 
 RUN_ID_ANY = re.compile(r"(\d{8}-\d{6}-[0-9a-f]{4})")
@@ -871,6 +870,22 @@ def gate(answer: str) -> str | None:
             "（数据时间、来源、记忆不能免）。")
 
 
+def hook_stat(data: dict, answer: str, outcome: str, attempt: int, reason: str) -> None:
+    """One line per gated answer in journal/hook_stats.jsonl (git-ignored) for the observation period: outcome
+    (pass / reject / warn), attempt number, the cited formats and runs, the problems. Never fails the hook."""
+    if "数据时间：" not in answer and "skill 核对" not in answer:
+        return
+    try:
+        lines = [g.group(0).strip() for g in GATE_LINE.finditer(answer)]
+        row = {"ts": rec.now().isoformat(timespec="seconds"), "session": data.get("session_id", ""),
+               "outcome": outcome, "attempt": attempt, "gate_lines": lines,
+               "problems": [p for p in reason.splitlines() if p.strip()][:12]}
+        with open(JOURNAL / "hook_stats.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def hook_main(stdin: str) -> int:
     """Claude Code Stop hook. Reads `last_assistant_message` (the transcript may not hold the final message yet).
     Exit 2 with the reason on stderr sends the answer back; after MAX_BLOCKS in a row the answer goes out with a
@@ -882,18 +897,21 @@ def hook_main(stdin: str) -> int:
             answer = turn_text(Path(data["transcript_path"]))
         reason = gate(answer or "")
         counter = Path(tempfile.gettempdir()) / f"analyst_gate_{data.get('session_id', 'x')}"
+        n = int(counter.read_text()) + 1 if counter.exists() else 1
         if reason is None:
             counter.unlink(missing_ok=True)
+            hook_stat(data, answer or "", "pass", n, "")
             close_runs(answer or "")
             return 0
-        n = int(counter.read_text()) + 1 if counter.exists() else 1
         if n > MAX_BLOCKS:
             counter.unlink(missing_ok=True)
+            hook_stat(data, answer or "", "warn", n, reason)
             close_runs(answer or "")
             print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查连续 {MAX_BLOCKS} 次未通过，这条回答没有通过核对，"
                                                f"不要当作完整分析：\n{reason[:800]}"}, ensure_ascii=False))
             return 0
         counter.write_text(str(n))
+        hook_stat(data, answer or "", "reject", n, reason)
         print(reason, file=sys.stderr)
         return 2
     except Exception as exc:  # never lock the session because the gate itself broke

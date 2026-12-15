@@ -443,6 +443,35 @@ class WatchUpdateTests(Base):
         with self.assertRaises(SystemExit):                     # an older session never overwrites a newer stamp
             rec.index_stamp(old)
 
+    def test_superseded_and_stamped_runs_write_nothing_and_a_failed_log_changes_nothing(self):
+        review = "2026-12-10"
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        b = self.start("20261209-200500-bbbb", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, review)
+        rec.index_plan(b, DAY, review)
+        for k in ("ULTA", "COO", "DOCU", "govit"):
+            self.watch(k, run=a)
+        save = rec.log_event
+
+        def crash(run, op, **kw):
+            if op == "index.stamp":
+                raise OSError("disk")
+            return save(run, op, **kw)
+        before = self.idx.read_bytes()
+        with mock.patch.object(rec, "log_event", side_effect=crash), self.assertRaises(OSError):
+            rec.index_stamp(a)
+        self.assertEqual(self.idx.read_bytes(), before)          # log failed first: INDEX untouched
+        with mock.patch.object(rec, "write_atomic", side_effect=OSError("disk")), self.assertRaises(OSError):
+            rec.index_stamp(a)                                   # logged, INDEX write failed
+        self.assertNotIn(a, self.idx.read_text(encoding="utf-8"))
+        rec.index_stamp(a)                                       # retry repairs the INDEX from the log
+        self.assertIn(a, self.idx.read_text(encoding="utf-8"))
+        for run in (a, b):
+            with self.assertRaises(SystemExit):
+                rec.index_set(run, "COO", next="2028-01-01")
+            with self.assertRaises(SystemExit):
+                rec.timeline(run, "COO", "过期任务写入", DAY)
+
     def test_answer_without_a_run_checks_and_closes_nothing(self):
         a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
         rec.index_plan(a, DAY, "2026-12-10")
@@ -454,6 +483,16 @@ class WatchUpdateTests(Base):
                          for _ in range(4)]
         self.assertEqual(codes[:3], [2, 2, 2])
         self.assertFalse(any(e["op"] == "run.close" for e in rec.events()))
+        named = f"排查 run {a} 的日志\nskill 核对：W journal/watch/INDEX.md 5/5 通过"   # an id in the body is not a binding
+        with mock.patch.object(ac, "datetime_today", return_value="2026-12-10"), \
+                mock.patch.object(ac.tempfile, "gettempdir", return_value=self.tmp.name), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            codes = [ac.hook_main(json.dumps({"session_id": "dev2", "last_assistant_message": named}))
+                     for _ in range(4)]
+        self.assertEqual(codes[:3], [2, 2, 2])
+        self.assertFalse(any(e["op"] == "run.close" for e in rec.events()))
+        stats = [json.loads(x) for x in (self.j / "hook_stats.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["outcome"] for r in stats[-4:]], ["reject", "reject", "reject", "warn"])
 
     def test_answer_closes_only_the_run_it_names(self):
         review = "2026-12-10"
@@ -492,6 +531,9 @@ class StopAndMemberTests(Base):
         self.assertEqual(ac.plan_shares("计划仓位上限：1,200 股")[0], 1200)
         self.assertIsNone(ac.plan_shares("计划仓位上限：待确认\n实际可下单股数：3 股")[0])
         self.assertEqual(ac.plan_shares("计划仓位上限：5 股（单只上限决定）\n实际可下单股数：3 股")[0], 5)
+        self.assertEqual(ac.plan_shares("计划仓位上限：2 股\n实际可下单股数：待确认（需可用现金 ≥ $500）")[0], 2)
+        for bad in ("计划仓位上限：2 股\n实际可下单股数：5 股（现金待确认）", "计划仓位上限：2 股\n实际可下单股数：5"):
+            self.assertIsNone(ac.plan_shares(bad)[0], bad)
         for bad in ("原计划仓位上限：5 股\n计划仓位上限：待确认", "计划仓位上限：5 股\n计划仓位上限：2 股",
                     "计划仓位上限：2 股\n实际可下单股数：5 股", "计划仓位上限：5 股，待确认"):
             self.assertIsNone(ac.plan_shares(bad)[0], bad)

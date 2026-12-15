@@ -298,7 +298,8 @@ looks small:
    nothing found), and `index stamp` (no date of yours: the tool writes it) refuses until that check passes. The
    list belongs to the New York session: a rerun after an interruption inherits what the earlier run owed. The gate
    line names the run (`skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and closes only it
-   (a W line without the run is refused). A session is completed once; an older or smaller list cannot stamp it. Every W
+   (a W line without the run is refused). A session is completed once; an older or smaller list cannot stamp it,
+   and once stamped no run of that session writes anything more. Every W
    item is not excusable.
 
 The check is structural (are the steps there, is every open hypothesis / falsifier reviewed with a state and

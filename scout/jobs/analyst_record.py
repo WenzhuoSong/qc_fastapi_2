@@ -134,6 +134,14 @@ def run_state(run: str | None) -> str:
         return f"run {run} is a replay (--cutoff): replays are read-only"
     if any(e.get("op") == "run.close" for e in evs):
         return f"run {run} is closed (its answer already went out): run analyst_recall again"
+    plans = [e for e in evs if e.get("op") == "watch.plan"]
+    if plans:
+        done = [e for e in events() if e.get("op") == "index.stamp" and e.get("session") == plans[-1]["session"]]
+        if any(e["run_id"] == run for e in done):
+            return f"run {run} has stamped session {plans[-1]['session']} complete: it writes nothing more"
+        if done:
+            return (f"run {run} is superseded: session {plans[-1]['session']} was completed by run "
+                    f"{done[-1]['run_id']}")
     return ""
 
 
@@ -347,8 +355,10 @@ def timeline(run: str, key: str, text: str, day: str | None) -> str:
         i = section_index(secs, "事件时间线")
         if line not in secs[i][1].splitlines():
             secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
-            write_atomic(path, join_sections(head, secs))
+            # log first: a failed log leaves the file unchanged, so a retry is a first write again (its real date);
+            # a failed file write after the log leaves an event whose line is absent, which a retry writes
             log_event(run, "timeline", key=key, line=line, session=day, recorded=ny_now().date().isoformat())
+            write_atomic(path, join_sections(head, secs))
         elif not any(e.get("op") == "timeline" and e.get("key") == key and e.get("line") == line
                      and e.get("run_id") == run for e in events(run)):
             # the line was already there (written earlier): this run confirms it, the first record keeps its date
@@ -412,16 +422,19 @@ def index_stamp(run: str, text: str | None = None) -> str:
     the run froze a list and the W check of that list passes (inside the lock, so nothing changes in between)."""
     from scout.jobs import analyst_check as ac
     idx = JOURNAL / "watch" / "INDEX.md"
-    require_run(run)
     with locked():
+        mine = [e for e in events(run) if e.get("op") == "index.stamp"]
+        if mine:        # a retry: the log says done; make sure the INDEX shows it (a write may have failed after it)
+            body = idx.read_text(encoding="utf-8")
+            if mine[-1]["text"] not in body:
+                write_atomic(idx, stamp_body(body, mine[-1]["text"]))
+            return str(idx)
         require_run(run)
         plans = [e for e in events(run) if e.get("op") == "watch.plan"]
         if not plans:
             raise SystemExit(f"run {run} froze no list (index plan): nothing to stamp")
         plan = plans[-1]
         stamps = [e for e in events() if e.get("op") == "index.stamp"]
-        if any(e["run_id"] == run and e.get("session") == plan["session"] for e in stamps):
-            return str(idx)                                     # this run already stamped: nothing to do
         done = [e for e in stamps if e.get("session") == plan["session"]]
         if done:
             raise SystemExit(f"session {plan['session']} was already completed by run {done[-1]['run_id']}; "
@@ -444,12 +457,17 @@ def index_stamp(run: str, text: str | None = None) -> str:
             raise SystemExit("not stamped, the W check fails:\n" + "\n".join(f"❌ {i.name}：{i.detail}" for i in failed))
         sg = now().astimezone(SGT).strftime("%Y-%m-%d %H:%M")
         line = f"最近一次更新：{sg} 新加坡（数据 {plan['session']} 收盘）（run_id：{run}）"
-        body = idx.read_text(encoding="utf-8")
-        body = re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
-            else body.rstrip("\n") + "\n\n" + line + "\n"
-        write_atomic(idx, body)
+        body = stamp_body(idx.read_text(encoding="utf-8"), line)
+        # log first: if the log cannot be written nothing changes; if the INDEX write fails after it, a retry of
+        # `index stamp` by this run repairs the INDEX from the log (the log is the record of completion)
         log_event(run, "index.stamp", session=plan["session"], review=plan["review"], text=line)
+        write_atomic(idx, body)
     return str(idx)
+
+
+def stamp_body(body: str, line: str) -> str:
+    return re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
+        else body.rstrip("\n") + "\n\n" + line + "\n"
 
 
 def due_keys(review: str, text: str | None = None) -> list[str]:

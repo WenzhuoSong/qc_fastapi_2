@@ -197,6 +197,24 @@ class AnalystRecallTests(unittest.TestCase):
         self.assertNotIn("后来才查明", text)                                        # third layer too
         self.assertIn("后来才查明", ar.build(["ULTA"], {}, "2026-12-15", NOW)[0])
 
+    def test_a_failed_log_leaves_no_line_so_the_retry_keeps_its_real_date(self):
+        from datetime import datetime as dt
+        run = "20261215-200000-cccc"
+        with rec.locked():
+            rec.log_event(run, "recall", keys=["ULTA"], mode="live", path="", header={})
+        save = rec.log_event
+
+        def crash(r, op, **kw):
+            if op == "timeline":
+                raise OSError("disk")
+            return save(r, op, **kw)
+        with mock.patch.object(rec, "now", return_value=dt.fromisoformat("2026-12-16T07:40:00+08:00")):
+            with mock.patch.object(rec, "log_event", side_effect=crash), self.assertRaises(OSError):
+                rec.timeline(run, "ULTA", "后来才确认的结果", "2026-12-09")
+            self.assertNotIn("后来才确认", (self.j / "watch" / "ULTA.md").read_text(encoding="utf-8"))
+            rec.timeline(run, "ULTA", "后来才确认的结果", "2026-12-09")
+        self.assertNotIn("后来才确认", ar.build(["ULTA"], {}, "2026-12-10", NOW)[0])
+
     def test_closed_after_cutoff_counts_as_open(self):
         (self.j / "watch" / "ULTA.md").write_text(WATCH.replace(
             "旧的假设。结果：成立（10-30）", "旧的假设。\n\n**结果**：成立（2026-12-10）：x"), encoding="utf-8")
