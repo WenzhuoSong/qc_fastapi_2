@@ -239,10 +239,23 @@ def line_date(path: Path, line: str) -> str:
     return m.group(1) if m else ""
 
 
+def late_lines(cutoff: str) -> set[tuple[str, str]]:
+    """(watch key, timeline line) pairs first written after `cutoff` (New York date of the first logged write,
+    whatever date the line shows): every replay path hides them."""
+    first: dict[tuple[str, str], str] = {}
+    for e in rec.events():
+        if e.get("op") == "timeline" and not e.get("repeat"):
+            k = (e.get("key", ""), (e.get("line") or "").strip())
+            d = e.get("recorded") or rec.ny_date(e["ts"])
+            first[k] = min(first.get(k, d), d)
+    return {k for k, d in first.items() if d > cutoff}
+
+
 def mentions(key: str, names: list[str], cutoff: str, replay: bool) -> list[tuple[str, str, int, str]]:
     hit = matcher(key, names)
     files = sorted(JOURNAL.glob("*.md")) + sorted((JOURNAL / "watch").glob("*.md"))
     out = []
+    late = late_lines(cutoff) if replay else set()
     for f in files:
         if f.name == "falsifiers.md" or f == JOURNAL / "watch" / f"{key}.md":
             continue
@@ -252,6 +265,8 @@ def mentions(key: str, names: list[str], cutoff: str, replay: bool) -> list[tupl
         own = bool(re.search(rf"-{re.escape(key)}(-|\.md)", f.name))
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if line.strip() and hit(line, own):
+                if f.parent.name == "watch" and (f.stem, line.strip()) in late:
+                    continue
                 d = line_date(f, line)
                 if (d and d <= cutoff) or (not d and not replay):
                     out.append((d or "----------", str(f), i, line.strip()[:SNIPPET]))
@@ -323,6 +338,8 @@ def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[
         t_open = [(h, c) for h, c, op in hypotheses(watch_text(th, cut), cut) if op]
         open_ids += [h for h, _ in t_open if h not in open_ids]
         L += [f"#### 所属主题 {th} 的开着的假设"] + ([c for _, c in t_open] or ["（无）"])
+        if replay:
+            L.append("（回放：主题成员名单没有历史版本，这里按今天的名单把本股归入该主题）")
     if key.startswith("theme-") and text:
         if replay:
             L.append("（回放：主题成员名单没有历史版本，下面用的是今天的名单）")
@@ -336,8 +353,7 @@ def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[
     L += [f"#### 最近的判断（shadow.csv，最近 {LAST_VERDICTS} 条）"] + ([fmt_s(r) for r in rows[-LAST_VERDICTS:]] or ["（无）"])
     if text:
         timeline = next((v for k, v in secs.items() if k.startswith("事件时间线")), "")
-        later = {e.get("line") for e in rec.events() if e.get("op") == "timeline" and e.get("key") == key
-                 and (e.get("recorded") or rec.ny_date(e["ts"])) > cutoff} if replay else set()
+        later = {ln for k, ln in late_lines(cutoff) if k == key} if replay else set()
         entries = [ln for ln in timeline.splitlines() if ln.strip().startswith("-")
                    and (line_date(Path("x"), ln) or "9999") <= cutoff and ln.strip() not in later]
         L += [f"#### 事件时间线（共 {len(entries)} 条，最近 {LAST_TIMELINE} 条）"] + entries[-LAST_TIMELINE:]

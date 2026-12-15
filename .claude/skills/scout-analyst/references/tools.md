@@ -65,7 +65,10 @@ list for that date (exactly once); its recall pack exists unaltered and covers t
 timeline line from that run dated the frozen session and present in the file; the plan came before any INDEX edit
 (by log order); only lines inside 「事件时间线」 count, and lines of the session's earlier runs count. Pass `--run <id>`
 (and write it in the gate line: `skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and
-closes that run only and wants its completion stamp. Memory, run and data-time items are marked not excusable. Exit 1 when
+closes that run only and wants its completion stamp. A W gate line without a run is refused and nothing is
+checked or closed for it. A session is stamped once: a second run of the same session, a run whose list lacks files
+a later run of the session froze, and a run of an older session after a newer one was stamped are all refused (the
+same run again is a no-op). The latest closed session honours 13:00 half days. Memory, run and data-time items are marked not excusable. Exit 1 when
 anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
 line and matching the real N/N; the answer needs its data-time line; one run per answer, not already closed;
 every stock of a cited recall run needs its own line (F / G); on release (or the warning after three blocks) the

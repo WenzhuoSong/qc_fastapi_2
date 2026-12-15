@@ -200,7 +200,8 @@ held) may follow in every case.
   answer out, its run is closed — it can neither write nor back another answer, so every new answer (a follow-up
   too) starts with a new recall. Replays show a falsifier from the day the tool recorded it (a 补录 line is
   invisible before), and a theme (its members, a stock's membership) only from its first record; a timeline line backfilled under
-  an earlier date shows only from the day it was written. A theme's member list has no history: replays use
+  an earlier date shows only from the day it was first written, in its own file and wherever another pack quotes it
+  (a repeat of an existing line keeps the first date). A theme's member list has no history: replays use
   today's list and the pack says so. Every write is stamped in New York time (freeze, first record, closing). One answer uses one run (several holdings: one batch recall). Never hand-edit ids, INDEX rows or the
   shadow file; 现状 and 长期摘要 prose may be edited by hand.
 - **Watch files** (user's decision 2026-12-15: history is read, not only written). One per stock or theme,
@@ -296,7 +297,8 @@ looks small:
    timeline line from the run dated the frozen New York session (no change is still a line: what was checked,
    nothing found), and `index stamp` (no date of yours: the tool writes it) refuses until that check passes. The
    list belongs to the New York session: a rerun after an interruption inherits what the earlier run owed. The gate
-   line names the run (`skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and closes only it. Every W
+   line names the run (`skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and closes only it
+   (a W line without the run is refused). A session is completed once; an older or smaller list cannot stamp it. Every W
    item is not excusable.
 
 The check is structural (are the steps there, is every open hypothesis / falsifier reviewed with a state and

@@ -91,16 +91,40 @@ def stop_price(text: str):
     return prices[0], ""
 
 
+SHARE_LABEL = re.compile(r"(计划仓位上限|实际可下单股数)\s*[：:]?\s*")
+SHARES = re.compile(r"(\d{1,3}(?:,\d{3})+|\d+)\s*股")
+
+
 def plan_shares(text: str) -> tuple[int | None, str]:
-    """「计划仓位上限：N 股」 as a field (实际可下单股数 is broker-side and never stands in for it)."""
-    m = re.search(r"计划仓位上限\s*[：:]?\s*([^，。；;\n]*)", text)
-    if not m:
+    """「计划仓位上限：N 股」 as a field: every current label (not one marked 原 / 上次 / 此前 …) must be exactly one
+    positive share count with no pending marker on its line, all equal; 「实际可下单股数」, when a number, must lie
+    within it (it never stands in for the plan's cap)."""
+    caps, bad, broker = [], [], []
+    for m in SHARE_LABEL.finditer(text):
+        if any(text[max(0, m.start() - len(w)): m.start()] == w for w in OLD_STOP):
+            continue
+        line = re.split(r"[。；;\n]", text[m.end():], maxsplit=1)[0]     # the field's sentence (「5 股，待确认」)
+        clause = re.split(r"[，]|,(?!\d{3})", line, maxsplit=1)[0].strip()
+        clause = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", clause)      # 「5 股（单只上限决定）」: the reason may follow
+        n = SHARES.fullmatch(clause)
+        value = int(n.group(1).replace(",", "")) if n else None
+        if m.group(1) == "计划仓位上限":
+            if value and value > 0 and not PENDING.search(line):
+                caps.append(value)
+            else:
+                bad.append(line.strip()[:30] or "（空）")
+        elif value is not None and not PENDING.search(line):
+            broker.append(value)
+    if bad:
+        return None, "计划仓位上限不是确定的股数：" + "；".join(bad)
+    if not caps:
         return None, "没有「计划仓位上限：N 股」"
-    v = m.group(1)
-    n = re.match(r"\s*(\d{1,3}(?:,\d{3})+|\d+)\s*股", v)
-    if not n or PENDING.search(v) or int(n.group(1).replace(",", "")) <= 0:
-        return None, f"计划仓位上限不是确定的股数：{v.strip()[:30] or '（空）'}"
-    return int(n.group(1).replace(",", "")), ""
+    if len(set(caps)) > 1:
+        return None, f"计划仓位上限互相矛盾：{sorted(set(caps))}"
+    over = [b for b in broker if b > caps[0]]
+    if over:
+        return None, f"实际可下单股数 {over[0]} 超过计划仓位上限 {caps[0]}"
+    return caps[0], ""
 
 
 F_SHORT = ["额外依据", "什么结果会削弱"]           # opportunity.md §4 lines
@@ -733,17 +757,12 @@ def run_keys(note: Path, start: str | None) -> list[str]:
 
 def w_answer_run(answer: str, given: str | None) -> str:
     """The watch-update run an answer is about: the gate line's `--run`; else a run id the answer names that froze a
-    list; else the run of today's latest completion stamp; else today's latest open plan. Never guessed from
-    another answer's state when the answer says which."""
+    list; else none (the answer is refused, and no run is checked or closed on its behalf)."""
     if given:
         return given
     planned = {e["run_id"] for e in rec.events() if e.get("op") == "watch.plan"}
     named = [r for r in RUN_ID_ANY.findall(answer) if r in planned]
-    if named:
-        return named[-1]
-    day = datetime_today()
-    stamps = [e for e in rec.events() if e.get("op") == "index.stamp" and e.get("review") == day]
-    return stamps[-1]["run_id"] if stamps else w_run(day)
+    return named[-1] if named else ""                   # never inferred from other runs' state
 
 
 RUN_ID_ANY = re.compile(r"(\d{8}-\d{6}-[0-9a-f]{4})")
@@ -811,6 +830,10 @@ def gate(answer: str) -> str | None:
             wrun = w_answer_run(answer, wrun)
         if not note.exists():
             problems.append(f"{note}：笔记不存在；先写笔记再检查。")
+            continue
+        if fmt == "W" and not wrun:
+            problems.append(f"{note}：W 的核对行要写明 run：`skill 核对：W journal/watch/INDEX.md --run <run_id> N/N 通过`"
+                            "（不写就不检查、也不关闭任何 run）")
             continue
         try:
             items = run(fmt, note, start, None, wrun if fmt == "W" else None)

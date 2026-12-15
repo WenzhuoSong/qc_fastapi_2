@@ -63,8 +63,12 @@ def last_session(at: datetime | None = None) -> str:
     trading day."""
     from datetime import timedelta
     from scout.market_calendar import is_us_equity_trading_day
+    from scout.market_calendar import us_equity_early_close
     t = (at or ny_now()).astimezone(NY)
-    d = t.date() - timedelta(days=1 if t.hour < 16 else 0)
+    d = t.date()
+    close = 13 if us_equity_early_close(d) else 16
+    if not is_us_equity_trading_day(d) or t.hour < close:
+        d -= timedelta(days=1)
     while not is_us_equity_trading_day(d):
         d -= timedelta(days=1)
     return d.isoformat()
@@ -344,7 +348,11 @@ def timeline(run: str, key: str, text: str, day: str | None) -> str:
         if line not in secs[i][1].splitlines():
             secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
             write_atomic(path, join_sections(head, secs))
-        log_event(run, "timeline", key=key, line=line, session=day, recorded=ny_now().date().isoformat())
+            log_event(run, "timeline", key=key, line=line, session=day, recorded=ny_now().date().isoformat())
+        elif not any(e.get("op") == "timeline" and e.get("key") == key and e.get("line") == line
+                     and e.get("run_id") == run for e in events(run)):
+            # the line was already there (written earlier): this run confirms it, the first record keeps its date
+            log_event(run, "timeline", key=key, line=line, session=day, repeat=True)
     return str(path)
 
 
@@ -411,6 +419,23 @@ def index_stamp(run: str, text: str | None = None) -> str:
         if not plans:
             raise SystemExit(f"run {run} froze no list (index plan): nothing to stamp")
         plan = plans[-1]
+        stamps = [e for e in events() if e.get("op") == "index.stamp"]
+        if any(e["run_id"] == run and e.get("session") == plan["session"] for e in stamps):
+            return str(idx)                                     # this run already stamped: nothing to do
+        done = [e for e in stamps if e.get("session") == plan["session"]]
+        if done:
+            raise SystemExit(f"session {plan['session']} was already completed by run {done[-1]['run_id']}; "
+                             f"run {run} is superseded")
+        newer = [e for e in stamps if e.get("session", "") > plan["session"]]
+        if newer:
+            raise SystemExit(f"a later session {newer[-1]['session']} is already stamped (run "
+                             f"{newer[-1]['run_id']}); run {run} of {plan['session']} cannot overwrite it")
+        owed = [k for e in events() if e.get("op") == "watch.plan" and e.get("session") == plan["session"]
+                for k in e.get("keys", [])]
+        extra = sorted(set(owed) - set(plan["keys"]))
+        if extra:
+            raise SystemExit(f"the session {plan['session']} owes {extra} (frozen by a later run), not in run "
+                             f"{run}'s list: finish it in the run that froze the full list")
         said = re.findall(r"数据\s*(\d{4}-\d{2}-\d{2})", text or "")
         if any(d != plan["session"] for d in said):
             raise SystemExit(f"the stamp text names {said}, the frozen session is {plan['session']}")

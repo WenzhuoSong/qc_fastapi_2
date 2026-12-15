@@ -177,6 +177,26 @@ class AnalystRecallTests(unittest.TestCase):
         self.assertNotIn("所属主题", text)
         self.assertNotIn("#### 成员", text)
 
+    def test_backfilled_lines_hidden_everywhere_and_repeats_keep_the_first_date(self):
+        from datetime import datetime as dt
+        (self.j / "watch" / "COO.md").write_text("# COO\n首次记录：2026-12-01 01:00 NY\n\n## 现状\n\n## 事件时间线\n\n",
+                                                encoding="utf-8")
+        run = "20261209-200000-aaaa"
+        with rec.locked():
+            rec.log_event(run, "recall", keys=["ULTA"], mode="live", path="", header={})
+        with mock.patch.object(rec, "now", return_value=dt.fromisoformat("2026-12-09T22:45:00+08:00")):
+            rec.timeline(run, "ULTA", "早已知道的事件", "2026-12-09")
+        late = "20261215-200000-bbbb"
+        with rec.locked():
+            rec.log_event(late, "recall", keys=["ULTA"], mode="live", path="", header={})
+        with mock.patch.object(rec, "now", return_value=dt.fromisoformat("2026-12-16T07:40:00+08:00")):
+            rec.timeline(late, "ULTA", "早已知道的事件", "2026-12-09")              # a repeat
+            rec.timeline(late, "COO", "ULTA 后来才查明的关联", "2026-12-09")         # backfilled, names ULTA
+        text, _, _ = ar.build(["ULTA"], {}, "2026-12-10", NOW)
+        self.assertIn("早已知道的事件", text)
+        self.assertNotIn("后来才查明", text)                                        # third layer too
+        self.assertIn("后来才查明", ar.build(["ULTA"], {}, "2026-12-15", NOW)[0])
+
     def test_closed_after_cutoff_counts_as_open(self):
         (self.j / "watch" / "ULTA.md").write_text(WATCH.replace(
             "旧的假设。结果：成立（10-30）", "旧的假设。\n\n**结果**：成立（2026-12-10）：x"), encoding="utf-8")

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import io
 import json
 from datetime import datetime
@@ -416,6 +418,43 @@ class WatchUpdateTests(Base):
         with self.assertRaises(SystemExit):                     # the session is complete
             rec.index_plan(self.start("20261209-202000-dddd", ["ULTA", "COO", "DOCU", "govit"]), DAY, review)
 
+    def test_a_session_is_completed_once_and_never_by_an_older_or_smaller_list(self):
+        review = "2026-12-10"
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        b = self.start("20261209-200500-bbbb", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, review)
+        rec.index_plan(b, DAY, review)
+        for k in ("ULTA", "COO", "DOCU", "govit"):
+            self.watch(k, run=a)
+        rec.index_stamp(a)
+        rec.index_stamp(a)                                      # same run again: no-op
+        before = self.idx.read_bytes()
+        with self.assertRaises(SystemExit):                     # the session is done; b is superseded
+            rec.index_stamp(b)
+        self.assertEqual(self.idx.read_bytes(), before)
+        with mock.patch.object(rec, "now", return_value=datetime.fromisoformat("2026-12-11T07:40:00+08:00")):
+            c = self.start("20261210-200000-cccc", ["ULTA", "COO", "DOCU", "govit"])
+            rec.index_plan(c, "2026-12-10", "2026-12-11")
+            for k in ("ULTA", "COO", "DOCU", "govit"):
+                self.watch(k, day="2026-12-10", run=c)
+            rec.index_stamp(c)
+        old = self.start("20261209-201000-dddd", ["ULTA"])
+        rec.log_event(old, "watch.plan", keys=["ULTA"], session="2026-12-08", review="2026-12-09", inherited=[])
+        with self.assertRaises(SystemExit):                     # an older session never overwrites a newer stamp
+            rec.index_stamp(old)
+
+    def test_answer_without_a_run_checks_and_closes_nothing(self):
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, "2026-12-10")
+        demo = "开发报告\n```\nskill 核对：W journal/watch/INDEX.md 5/5 通过\n```"
+        with mock.patch.object(ac, "datetime_today", return_value="2026-12-10"), \
+                mock.patch.object(ac.tempfile, "gettempdir", return_value=self.tmp.name):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                codes = [ac.hook_main(json.dumps({"session_id": "dev", "last_assistant_message": demo}))
+                         for _ in range(4)]
+        self.assertEqual(codes[:3], [2, 2, 2])
+        self.assertFalse(any(e["op"] == "run.close" for e in rec.events()))
+
     def test_answer_closes_only_the_run_it_names(self):
         review = "2026-12-10"
         a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
@@ -452,6 +491,10 @@ class StopAndMemberTests(Base):
         self.assertEqual(ac.stop_price("上次止损价：$75；系统止损价：$80")[0], Decimal("80"))
         self.assertEqual(ac.plan_shares("计划仓位上限：1,200 股")[0], 1200)
         self.assertIsNone(ac.plan_shares("计划仓位上限：待确认\n实际可下单股数：3 股")[0])
+        self.assertEqual(ac.plan_shares("计划仓位上限：5 股（单只上限决定）\n实际可下单股数：3 股")[0], 5)
+        for bad in ("原计划仓位上限：5 股\n计划仓位上限：待确认", "计划仓位上限：5 股\n计划仓位上限：2 股",
+                    "计划仓位上限：2 股\n实际可下单股数：5 股", "计划仓位上限：5 股，待确认"):
+            self.assertIsNone(ac.plan_shares(bad)[0], bad)
 
     def test_members_are_tickers_not_words(self):
         self.assertEqual(ac.member_list("政府 IT 服务：SAIC 披露源、BAH 同业及信号"), ["SAIC", "BAH"])
