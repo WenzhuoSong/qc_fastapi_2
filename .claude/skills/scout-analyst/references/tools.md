@@ -60,9 +60,10 @@ open_ids, open_ids_by_key, mode, cutoff — equal to the logged recall) and live
 covering the note's objects; cited by no other section (F / G batch packs: one note file per stock); a 「记忆复核」
 table for this note's open ids with a state legal for the id's kind, new evidence and an effect; for E / F / G a
 timeline line written by this run on each object's watch file, and a watch file for each 值得深评 / 支持 lead. W
-(`journal/watch/INDEX.md`, `--date` = the Singapore review date): the latest `index plan` is today's, its recall
-covers the frozen list, every listed file got a timeline line from that run, and the plan came before any INDEX
-edit. Memory, run and data-time items are marked not excusable. Exit 1 when
+(`journal/watch/INDEX.md`, `--date` = the Singapore review date): the run is the latest open one that froze a
+list for that date (exactly once); its recall pack exists unaltered and covers the list; every listed file got a
+timeline line from that run dated the frozen session and present in the file; the plan came before any INDEX edit
+(by log order). The hook also wants the INDEX stamp of that run. Memory, run and data-time items are marked not excusable. Exit 1 when
 anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
 line and matching the real N/N; the answer needs its data-time line; one run per answer, not already closed;
 every stock of a cited recall run needs its own line (F / G); on release (or the warning after three blocks) the
@@ -92,6 +93,7 @@ explanation is never 成立), `hypothesis add KEY --type 经营|定价|价格 --
 `timeline KEY --text [--date]` (duplicates ignored), `watch new KEY --title --kind 个股|主题 --direction --status
 --source --plan --next [--window --members]` (file and INDEX row prepared together), `index KEY [--status
 --direction --plan --next]`, `index plan --session <NY day> --review <SG day>` (freezes the watch update's list;
-refused if the run's recall missed a file), `index stamp --text "…"`, read-only `due --review <SG day>`, `shadow add --ticker T [--theme theme-x] --depth --verdict
-[--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]`. One file
+refused if the run's recall missed a file), `index stamp --text "…"` (refused unless the run's W check passes, checked inside the lock), read-only `due --review <SG day>`, `shadow add --ticker T [--theme theme-x] --depth --verdict
+[--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]` (date,
+judged_at and run_id are written by the tool in New York time; overriding them is refused). One file
 lock, atomic replace, every write logged with its run.

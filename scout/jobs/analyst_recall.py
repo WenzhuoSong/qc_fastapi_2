@@ -99,6 +99,10 @@ def falsifiers(cutoff: str | None = None, replay: bool = False) -> list[dict]:
     if cutoff is None:
         return rows
     rows = [f for f in rows if not f["written_date"] or f["written_date"] <= cutoff]
+    if replay:          # a row exists from the day the tool recorded it, whatever date was written in it
+        recorded = {e["id"]: e.get("recorded") or rec.ny_date(e["ts"]) for e in rec.events()
+                    if e.get("op") == "falsifier.add"}
+        rows = [f for f in rows if recorded.get(f["id"], "") <= cutoff]
     return [as_of(f, cutoff) for f in rows] if replay else rows
 
 
@@ -191,14 +195,17 @@ def watch_text(key: str, cutoff: str | None = None) -> str:
     return text
 
 
-def members(theme: str) -> list[str]:
-    text = watch_text(theme)
+def members(theme: str, cutoff: str | None = None) -> list[str]:
+    """A theme's members (structured `- 成员：` line, else the title's parentheses); none before the theme existed.
+    Replays use today's member list for a theme that existed then (the list has no history of its own)."""
+    from scout.jobs.analyst_check import member_list
+    text = watch_text(theme, cutoff)
     m = re.search(r"^-\s*成员：(.+)$", text, re.M) or re.match(r"#[^（(\n]*[（(]([^）)\n]+)[）)]", text)
-    return re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9.]{0,5}(?![A-Za-z0-9])", m.group(1)) if m else []
+    return member_list(m.group(1)) if m else []
 
 
-def themes_of(key: str) -> list[str]:
-    return [p.stem for p in sorted((JOURNAL / "watch").glob("theme-*.md")) if key in members(p.stem)]
+def themes_of(key: str, cutoff: str | None = None) -> list[str]:
+    return [p.stem for p in sorted((JOURNAL / "watch").glob("theme-*.md")) if key in members(p.stem, cutoff)]
 
 
 def aliases(key: str, extra: list[str]) -> list[str]:
@@ -312,12 +319,12 @@ def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[
     else:
         L += ["#### 档案", f"（没有 journal/watch/{key}.md：第一次记录）"]
     L += ["#### 开着的证伪项（提到它的）"] + ([fmt_f(f) for f in fs if is_open(f)] or ["（无）"])
-    for th in ([] if key.startswith("theme-") else themes_of(key)):
+    for th in ([] if key.startswith("theme-") else themes_of(key, cut)):
         t_open = [(h, c) for h, c, op in hypotheses(watch_text(th, cut), cut) if op]
         open_ids += [h for h, _ in t_open if h not in open_ids]
         L += [f"#### 所属主题 {th} 的开着的假设"] + ([c for _, c in t_open] or ["（无）"])
-    if key.startswith("theme-"):
-        for m in members(key):
+    if key.startswith("theme-") and text:
+        for m in members(key, cut):
             m_open = [(h, c) for h, c, op in hypotheses(watch_text(m, cut), cut) if op]
             m_fs = [f for f in falsifiers_for(m, aliases(m, []), cutoff, replay) if is_open(f)]
             m_rows = shadow(m, cutoff)

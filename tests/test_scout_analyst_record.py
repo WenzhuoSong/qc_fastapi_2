@@ -132,12 +132,11 @@ class AnalystRecordTests(unittest.TestCase):
     def test_index_row_and_stamp(self):
         rec.watch_new("20261216-073000-aaaa", "CHWY", "Chewy", "个股", "看多", "活跃", "EDGAR", "计划未覆盖", "", "2026-12-20", "")
         rec.index_set("20261216-073000-aaaa", "CHWY", status="观察", next="2027-01-05")
-        rec.index_stamp("20261216-073000-aaaa", "2026-12-16 07:40")
-        rec.index_stamp("20261216-073000-aaaa", "2026-12-17 07:40")
         idx = (self.j / "watch" / "INDEX.md").read_text(encoding="utf-8")
         self.assertIn("| 观察 | EDGAR | 计划未覆盖 | 2027-01-05 |", idx)
-        self.assertEqual(idx.count("最近一次更新"), 1)
-        self.assertIn("2026-12-17 07:40（run_id：20261216-073000-aaaa）", idx)
+        with self.assertRaises(SystemExit):                       # no frozen list: no completion stamp
+            rec.index_stamp("20261216-073000-aaaa", "2026-12-16 07:40")
+        self.assertNotIn("最近一次更新", (self.j / "watch" / "INDEX.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

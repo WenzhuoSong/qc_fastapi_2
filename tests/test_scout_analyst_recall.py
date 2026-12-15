@@ -161,6 +161,22 @@ class AnalystRecallTests(unittest.TestCase):
         f = {f["id"]: f for f in ar.falsifiers("2026-12-12", replay=True)}["F009"]
         self.assertEqual(f["result"], "12-10：z")                  # text of unknown date is hidden
 
+    def test_replay_uses_recorded_dates_and_themes_that_existed(self):
+        with rec.locked():
+            rec.log_event("20261215-000000-bbbb", "recall", keys=["market"], mode="live", path="", header={})
+        from datetime import datetime as dt
+        with mock.patch.object(rec, "now", return_value=dt.fromisoformat("2026-12-16T07:40:00+08:00")):
+            fid = rec.falsifier_add("20261215-000000-bbbb", "12-09", "预期", "补录", direction="上行", threshold="5%",
+                                    benchmark="SPY", deadline="2026-12-31")
+        self.assertNotIn(fid, [f["id"] for f in ar.falsifiers("2026-12-10", replay=True)])   # recorded 12-15
+        self.assertIn(fid, [f["id"] for f in ar.falsifiers("2026-12-15", replay=True)])
+        (self.j / "watch" / "theme-retail.md").write_text(THEME.replace("# 主题：零售（ULTA、XRT）",
+                                                          "# 主题：零售（ULTA、XRT）\n首次记录：2026-12-06 01:50 NY"),
+                                                          encoding="utf-8")
+        text, _, _ = ar.build(["ULTA", "theme-retail"], {}, "2026-12-01", NOW)
+        self.assertNotIn("所属主题", text)
+        self.assertNotIn("#### 成员", text)
+
     def test_closed_after_cutoff_counts_as_open(self):
         (self.j / "watch" / "ULTA.md").write_text(WATCH.replace(
             "旧的假设。结果：成立（10-30）", "旧的假设。\n\n**结果**：成立（2026-12-10）：x"), encoding="utf-8")

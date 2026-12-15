@@ -313,7 +313,9 @@ def hypothesis_close(run: str, hid: str, outcome: str, note: str) -> str:
 
 def timeline(run: str, key: str, text: str, day: str | None) -> str:
     path = watch_path(key)
-    line = f"- {day or now().date().isoformat()} {clean('text', text)}"
+    day = day or ny_now().date().isoformat()
+    date.fromisoformat(day)
+    line = f"- {day} {clean('text', text)}"
     require_run(run)
     with locked():
         require_run(run)
@@ -324,7 +326,7 @@ def timeline(run: str, key: str, text: str, day: str | None) -> str:
         if line not in secs[i][1].splitlines():
             secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
             write_atomic(path, join_sections(head, secs))
-        log_event(run, "timeline", key=key, line=line)
+        log_event(run, "timeline", key=key, line=line, session=day)
     return str(path)
 
 
@@ -379,11 +381,19 @@ def index_set(run: str, key: str, **fields: str) -> str:
 
 
 def index_stamp(run: str, text: str) -> str:
-    """Replace the INDEX's 「最近一次更新：…」 line (the watch update's run stamp)."""
+    """Replace the INDEX's 「最近一次更新：…」 line: the watch update's completion stamp. Refused unless the run froze a
+    list and the W check of that list passes (run inside the lock, so nothing changes in between)."""
+    from scout.jobs import analyst_check as ac
     idx = JOURNAL / "watch" / "INDEX.md"
     require_run(run)
     with locked():
         require_run(run)
+        plans = [e for e in events(run) if e.get("op") == "watch.plan"]
+        if not plans:
+            raise SystemExit(f"run {run} froze no list (index plan): nothing to stamp")
+        failed = [i for i in ac.check_w_run(run, plans[-1]["review"]) if not i.ok]
+        if failed:
+            raise SystemExit("not stamped, the W check fails:\n" + "\n".join(f"❌ {i.name}：{i.detail}" for i in failed))
         body = idx.read_text(encoding="utf-8")
         line = f"最近一次更新：{clean('text', text)}（run_id：{run}）"
         body = re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
@@ -418,6 +428,8 @@ def index_plan(run: str, session: str, review: str) -> list[str]:
     require_run(run)
     with locked():
         require_run(run)
+        if any(e.get("op") == "watch.plan" for e in events(run)):
+            raise SystemExit(f"run {run} already froze its list; a run freezes once")
         keys = due_keys(review)
         recall = [e for e in events(run) if e.get("op") == "recall"][-1]
         missed = [k for k in keys if k not in recall.get("keys", [])]
@@ -441,13 +453,16 @@ def shadow_add(run: str, fields: dict[str, str]) -> str:
         for extra in SHADOW_EXTRA:
             if extra not in header:
                 header.append(extra)
+        fixed = [k for k in ("date", "judged_at", "run_id") if k in fields]
+        if fixed:
+            raise SystemExit(f"{fixed} are set by the tool (New York time of this write), never by hand")
         unknown = [k for k in fields if k not in header]
         if unknown:
             raise SystemExit(f"unknown shadow column(s): {unknown}; columns: {header}")
         fields = {**fields, "run_id": run}
         t = ny_now()
-        fields.setdefault("date", t.date().isoformat())
-        fields.setdefault("judged_at", t.strftime("%Y-%m-%d %H:%M ") + "纽约")
+        fields["date"] = t.date().isoformat()
+        fields["judged_at"] = t.strftime("%Y-%m-%d %H:%M ") + "纽约"
         for need in ("ticker", "depth", "verdict"):
             if not fields.get(need):
                 raise SystemExit(f"--{need} is required")
@@ -511,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     sa.add_argument("--ticker", required=True)
     sa.add_argument("--theme", default="", help="theme key when the row belongs to a theme")
     for a in ("origin", "depth", "verdict", "main-reason", "scout-signal", "catalyst", "trap", "window", "benchmark",
-              "note", "date"):
+              "note"):
         sa.add_argument(f"--{a}", default="")
     sa.add_argument("--field", action="append", default=[], help="column=value for any other shadow column")
     a = ap.parse_args(argv)
@@ -540,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         fields = {"ticker": a.ticker, "theme_key": a.theme, "origin": a.origin, "depth": a.depth, "verdict": a.verdict,
                   "main_reason": a.main_reason, "scout_signal_at_discovery": a.scout_signal, "catalyst": a.catalyst,
-                  "trap": a.trap, "window": a.window, "benchmark": a.benchmark, "note": a.note, "date": a.date}
+                  "trap": a.trap, "window": a.window, "benchmark": a.benchmark, "note": a.note}
         fields = {k: v for k, v in fields.items() if v}
         for kv in a.field:
             k, _, v = kv.partition("=")

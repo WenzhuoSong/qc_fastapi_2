@@ -108,8 +108,8 @@ class Base(unittest.TestCase):
         for r in ("20261209-090000-0000", "20261209-110000-ffff"):
             register(r)
         self.pack({"CHWY": "", "NDAQ": "H-NDAQ-1 F007", "ULTA": "", "market": "F007"})
-        rec.shadow_add(RUN, {"ticker": "CHWY", "depth": "深评", "verdict": "保留", "date": DAY})
-        rec.shadow_add(RUN, {"ticker": "NDAQ", "depth": "初筛", "verdict": "线索", "date": DAY})
+        rec.shadow_add(RUN, {"ticker": "CHWY", "depth": "深评", "verdict": "保留"})
+        rec.shadow_add(RUN, {"ticker": "NDAQ", "depth": "初筛", "verdict": "线索"})
 
     def tearDown(self):
         for p in self.ps:
@@ -133,7 +133,9 @@ class Base(unittest.TestCase):
         return path
 
     def watch(self, key: str, day: str = DAY, run: str | None = RUN) -> None:
-        (self.j / "watch" / f"{key}.md").write_text(WATCH.format(k=key, d="2026-12-01"), encoding="utf-8")
+        path = self.j / "watch" / f"{key}.md"
+        if not path.exists():
+            path.write_text(WATCH.format(k=key, d="2026-12-01"), encoding="utf-8")
         if run:
             rec.timeline(run, key, "复核 → 对 H-%s-1：无关" % key, day)
 
@@ -344,22 +346,50 @@ class WatchUpdateTests(Base):
     def test_due_list_is_frozen_and_checked(self):
         idx = self.j / "watch" / "INDEX.md"
         idx.write_text(self.INDEX, encoding="utf-8")
-        self.assertEqual(rec.due_keys("2026-12-10"), ["ULTA", "COO", "DOCU", "govit"])   # SG review date, 休眠 due
-        run = "20261209-200000-1111"
-        register(run, keys=["ULTA", "COO"])
+        review = "2026-12-10"
+        self.assertEqual(rec.due_keys(review), ["ULTA", "COO", "DOCU", "govit"])     # SG review date, 休眠 due
+        short = "20261209-200000-1111"
+        self.pack({"ULTA": "", "COO": ""}, name="recall_2026-12-09_200000-1111_w.md", run=short)
         with self.assertRaises(SystemExit):                     # recall missed DOCU and govit
-            rec.index_plan(run, DAY, "2026-12-10")
+            rec.index_plan(short, DAY, review)
         run = "20261209-200500-2222"
-        register(run, keys=["ULTA", "COO", "DOCU", "govit"])
-        rec.index_plan(run, DAY, "2026-12-10")
+        self.pack({k: "" for k in ("ULTA", "COO", "DOCU", "govit")}, name="recall_2026-12-09_200500-2222_w.md", run=run)
+        rec.index_plan(run, DAY, review)
+        with self.assertRaises(SystemExit):                     # one list per run
+            rec.index_plan(run, DAY, review)
         for k in ("ULTA", "COO", "DOCU"):
             self.watch(k, run=run)
+        self.watch("govit", day="2026-12-08", run=run)          # the wrong session does not count
         rec.index_set(run, "govit", next="2027-01-01")          # moving the date does not drop the duty
-        failed = self.failed(ac.run("W", idx, None, "2026-12-10"))
-        self.assertIn("名单上的每个文件都有本次时间线", failed)
-        self.watch("govit", run=run)
-        self.assertEqual(self.failed(ac.run("W", idx, None, "2026-12-10")), [])
-        self.assertIn("名单是这次（新加坡 2026-12-11）冻结的", self.failed(ac.run("W", idx, None, "2026-12-11")))
+        failed = self.failed(ac.run("W", idx, None, review))
+        self.assertIn("名单上的每个文件都有本次时间线（日期 = 冻结的交易日）", failed)
+        with self.assertRaises(SystemExit):                     # no stamp before the check passes
+            rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
+        self.assertIn("2026-12-09 复核", "- 2026-12-09 复核")
+        rec.timeline(run, "govit", "复核：查了 8-K 和价格，没有变化", DAY)
+        self.assertEqual(self.failed(ac.run("W", idx, None, review)), [])
+        answer = ("数据时间：纽约 18:40 / 新加坡 07:40\n"
+                  f"skill 核对：W {idx} {len(ac.run('W', idx, None, review))}/{len(ac.run('W', idx, None, review))} 通过")
+        with mock.patch.object(ac, "datetime_today", return_value=review):
+            self.assertIn("完成印记", ac.gate(answer))          # the stamp is part of finishing
+            rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
+            self.assertIsNone(ac.gate(answer))
+        (self.j / "data" / "recall_2026-12-09_200500-2222_w.md").unlink()
+        self.assertIn("回忆包存在、未改动且覆盖名单", self.failed(ac.run("W", idx, None, review)))
+
+
+class StopAndMemberTests(Base):
+    def test_stop_price_field(self):
+        self.assertEqual(ac.stop_price("系统止损价：$80.00")[0], 80.0)
+        self.assertEqual(ac.stop_price("止损 80 美元。持有后适用 20% 移动止损")[0], 80.0)
+        for bad in ("系统止损价：5 股", "系统止损价：$0", "系统止损价：待确认。此前止损价：$80",
+                    "系统止损价：$80.00（待确认）", "止损距离 12.5%", "止损待确认，需现金 ≥ $500",
+                    "系统止损价：$80；止损价：$75"):
+            self.assertIsNone(ac.stop_price(bad)[0], bad)
+
+    def test_members_are_tickers_not_words(self):
+        self.assertEqual(ac.member_list("政府 IT 服务：SAIC 披露源、BAH 同业及信号"), ["SAIC", "BAH"])
+        self.assertEqual(ac.member_list("BRK-B、BAH"), ["BRK-B", "BAH"])
 
 
 class AnalystGateTests(Base):
