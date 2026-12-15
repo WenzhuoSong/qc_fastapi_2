@@ -3,98 +3,172 @@
     .venv/bin/python -m scout.jobs.analyst_recall ULTA
     .venv/bin/python -m scout.jobs.analyst_recall CHWY LULU theme-govit --alias CHWY=Chewy
     .venv/bin/python -m scout.jobs.analyst_recall market
-    .venv/bin/python -m scout.jobs.analyst_recall market --cutoff 2026-12-01      # as the journal stood then
+    .venv/bin/python -m scout.jobs.analyst_recall market --cutoff 2026-12-01      # replay: as known on that date
 
-Reads `journal/` only (git-ignored notes; no database, no network). Each call writes a new, never overwritten
-snapshot `journal/data/recall_<date>_<HHMMSS>_<keys>.md` and prints its path; its header records `generated_at`,
-`cutoff`, `keys`, `open_ids` and a `sha256` of the body, so a note keeps pointing at exactly what it read.
+Reads `journal/` only (no database, no network). Each call starts one **run**: it prints the run id and writes a new
+snapshot `journal/data/recall_<date>_<HHMMSS>-<rand>_<keys>.md` (created exclusively, never overwritten) and a
+`recall` event in `journal/record_log.jsonl`. The header (`run_id`, `mode`, `keys`, `open_ids`, `open_ids_by_key`,
+`generated_at`, `cutoff`, `sha256` of everything after the `---` line) is what `analyst_check` verifies; the note
+cites the run id, and every write of the analysis goes through `analyst_record --run <run_id>`.
 
-Layers, in reading order:
-1. 必读: the watch file's 现状, open hypotheses (`H-<KEY>-n`), open falsifiers that name the key (`F###`), the
-   open hypotheses of every theme the stock belongs to (theme files list `- 成员：`), the last verdicts and the
-   last timeline lines. For `market`: every open falsifier, the last close note's 明天验证什么, the last weekly's
-   下周日历 (by heading; a missing heading is a warning, never a stand-in line).
-2. 相关: 长期摘要, closed hypotheses, closed falsifiers, every shadow verdict; a theme also gets each member's
-   verdicts and open ids, kept per member.
-3. 追溯: an index of every earlier note line mentioning the key (file, date, line numbers) with the newest lines
-   quoted; open the file for the rest.
+Layers, in reading order: 1 必读 (现状, open hypotheses incl. the stock's themes, open falsifiers naming it, last
+verdicts and timeline lines; for `market`: open falsifiers, the last close note's 明天验证什么, the last weekly's
+下周日历 by heading, the watch index), 2 相关 (长期摘要, closed hypotheses and falsifiers, every verdict; a theme adds
+each member's verdicts, open hypotheses and open falsifiers), 3 追溯 (an index of every earlier note line that
+mentions the key, newest quoted).
 
-`--cutoff` keeps notes dated on or before it (file-name date, timeline / shadow dates, falsifier 写于). The watch
-file's 现状 is always today's version (marked when cutoff < today). The first lines are machine-readable;
-`analyst_check` requires a note to cite a pack of its date with the right keys and to review every open id in it.
-Scout's own history of the stock (ledger judgments, rule signals, events, trades) comes from `analyst.py ticker X`.
+**Replay mode** (`--cutoff` before today) shows only what was known on the cutoff date: notes and timeline lines
+dated on or before it (undated lines dropped), shadow rows by date, hypotheses frozen by then and closed only if
+closed by then, falsifiers written by then with their state rebuilt from `record_log.jsonl` events, or for older
+rows from the dated fragments of their result text (a row whose verdict came later shows as 开着); 现状, 长期摘要
+and the watch index are left out (only today's version exists). What it cannot see: a note edited after its date
+(the journal has no history before the event log) — say so when a replay is used to judge past research.
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
+import json
 import re
+import secrets
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from scout.jobs import analyst_record as rec
+
 JOURNAL = Path("journal")
 OPEN_STATES = {"", "开着"}
 SNIPPET = 200
-QUOTED = 20            # newest mention lines quoted in layer 3
+QUOTED = 20
 LAST_TIMELINE = 5
 LAST_VERDICTS = 3
 HYP = re.compile(r"\*\*假设\s+(H-[A-Za-z0-9.\-]+?-\d+)(?:｜([^*]+))?\*\*")
 
 
-# --- journal readers ---------------------------------------------------------------------------------------------
+# --- dates -------------------------------------------------------------------------------------------------------
 
-def falsifiers(cutoff: str | None = None) -> list[dict]:
-    """Rows of journal/falsifiers.md: 编号 | 写于 | 解释 | 证伪条件 | 检查期限 | 状态 | 结果; written on / before cutoff."""
-    path = JOURNAL / "falsifiers.md"
-    if not path.exists():
-        return []
+def first_year() -> int:
+    """The year the journal starts (earliest dated note); falsifier rows without a year count on from it."""
+    years = [int(p.name[:4]) for p in JOURNAL.glob("*.md") if re.match(r"\d{4}-\d{2}-\d{2}", p.name)]
+    return min(years) if years else date.today().year
+
+
+def mmdd_dates(text: str, year: int, after_month: int | None = None) -> list[str]:
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if line.strip().startswith("|") and cells and re.fullmatch(r"F\d{3,}", cells[0]):
-            cells += [""] * (7 - len(cells))
-            f = dict(zip(("id", "written", "claim", "condition", "due", "state", "result"), cells))
-            if cutoff is None or written_on_or_before(f["written"], cutoff):
-                out.append(f)
+    for m in re.finditer(r"(?<!\d)(\d{2})-(\d{2})(?!\d)", text):
+        mo = int(m.group(1))
+        if not 1 <= mo <= 12:
+            continue
+        y = year + (1 if after_month is not None and mo < after_month - 6 else 0)
+        out.append(f"{y}-{m.group(1)}-{m.group(2)}")
     return out
 
 
-def written_on_or_before(written: str, cutoff: str) -> bool:
-    m = re.match(r"(?:(\d{4})-)?(\d{2})-(\d{2})", written)
-    if not m:
-        return True
-    year = m.group(1) or cutoff[:4]
-    d = f"{year}-{m.group(2)}-{m.group(3)}"
-    if not m.group(1) and d > cutoff and int(m.group(2)) > int(cutoff[5:7]):
-        d = f"{int(year) - 1}-{m.group(2)}-{m.group(3)}"        # December row read with a January cutoff
-    return d <= cutoff
+# --- falsifiers --------------------------------------------------------------------------------------------------
+
+def falsifiers(cutoff: str | None = None, replay: bool = False) -> list[dict]:
+    """Rows of journal/falsifiers.md (编号 | 写于 | 解释 | 证伪条件 | 检查期限 | 状态 | 结果), each with `written_date`
+    (years assigned in file order from the journal's first year, rolling over when the month goes back). With
+    `cutoff`, only rows written by then; in replay mode the state and result are rebuilt as of the cutoff."""
+    path = JOURNAL / "falsifiers.md"
+    if not path.exists():
+        return []
+    rows, year, last_month = [], first_year(), 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not (line.strip().startswith("|") and cells and re.fullmatch(r"F\d{3,}", cells[0])):
+            continue
+        cells += [""] * (7 - len(cells))
+        f = dict(zip(("id", "written", "claim", "condition", "due", "state", "result"), cells))
+        m = re.match(r"(?:(\d{4})-)?(\d{2})-(\d{2})", f["written"])
+        if m:
+            mo = int(m.group(2))
+            if m.group(1):
+                year = int(m.group(1))
+            elif mo < last_month - 6:
+                year += 1
+            last_month = mo
+            f["written_date"] = f"{year}-{m.group(2)}-{m.group(3)}"
+        else:
+            f["written_date"] = ""
+        rows.append(f)
+    if cutoff is None:
+        return rows
+    rows = [f for f in rows if not f["written_date"] or f["written_date"] <= cutoff]
+    return [as_of(f, cutoff) for f in rows] if replay else rows
+
+
+def as_of(f: dict, cutoff: str) -> dict:
+    """The row as it stood at the end of `cutoff`: from logged updates when there are any, else from the dated
+    fragments of the result text."""
+    f = dict(f)
+    logged = [e for e in rec.events() if e.get("op") == "falsifier.update" and e.get("id") == f["id"]]
+    if logged:
+        kept = [e for e in logged if e["ts"][:10] <= cutoff]
+        f["state"] = kept[-1]["state"] if kept else "开着"
+        f["result"] = "；".join(e["result"] for e in kept)
+        return f
+    year = int(f["written_date"][:4]) if f["written_date"] else first_year()
+    month = int(f["written_date"][5:7]) if f["written_date"] else 1
+    parts = [p for p in re.split(r"[；;]", f["result"]) if p.strip()]
+    kept, dropped = [], False
+    for p in parts:
+        ds = mmdd_dates(p[:12], year, month)
+        if ds and ds[0] > cutoff:
+            dropped = True
+            continue
+        kept.append(p)
+    f["result"] = "；".join(kept)
+    if f["state"] not in OPEN_STATES:
+        last = next((mmdd_dates(p[:12], year, month) for p in reversed(kept) if mmdd_dates(p[:12], year, month)), [])
+        if dropped or not last:
+            f["state"] = f"开着（截至 {cutoff}）"
+    return f
 
 
 def is_open(f: dict) -> bool:
-    return f["state"] in OPEN_STATES
+    return f["state"] in OPEN_STATES or f["state"].startswith("开着")
 
+
+# --- watch files -------------------------------------------------------------------------------------------------
 
 def watch_sections(text: str) -> dict[str, str]:
     parts = re.split(r"^## ", text, flags=re.M)
     return {p.split("\n", 1)[0].strip(): p.split("\n", 1)[1] if "\n" in p else "" for p in parts[1:]}
 
 
-def hypotheses(text: str) -> list[tuple[str, str, bool]]:
-    """(id, text up to the next hypothesis, open?) for each `**假设 H-…[｜类型]**` in a watch file."""
+def hypotheses(text: str, cutoff: str | None = None) -> list[tuple[str, str, bool]]:
+    """(id, text, open?) for each `**假设 H-…[｜类型]**`. With `cutoff`: only those frozen by then, and one closed
+    after the cutoff counts as open (its result line removed)."""
     out = []
     for name, body in watch_sections(text).items():
         for m in HYP.finditer(body):
             nxt = HYP.search(body, m.end())
             chunk = body[m.start(): nxt.start() if nxt else len(body)].strip()
-            out.append((m.group(1), chunk, name.startswith("开着")))
+            is_open_ = name.startswith("开着")
+            if cutoff:
+                frozen = re.search(r"（(\d{4}-\d{2}-\d{2})[^）]*冻结", chunk)
+                if frozen and frozen.group(1) > cutoff:
+                    continue
+                closed = re.search(r"\*\*结果\*\*：[^（\n]*（(\d{4}-\d{2}-\d{2})）", chunk)
+                if not is_open_ and closed and closed.group(1) > cutoff:
+                    is_open_, chunk = True, chunk[: closed.start()].strip()
+            out.append((m.group(1), chunk, is_open_))
     return out
 
 
-def watch_text(key: str) -> str:
+def watch_text(key: str, cutoff: str | None = None) -> str:
     w = JOURNAL / "watch" / f"{key}.md"
-    return w.read_text(encoding="utf-8") if w.exists() else ""
+    if not w.exists():
+        return ""
+    text = w.read_text(encoding="utf-8")
+    if cutoff:
+        first = re.search(r"首次记录：(\d{4}-\d{2}-\d{2})", text)
+        if first and first.group(1) > cutoff:
+            return ""
+    return text
 
 
 def members(theme: str) -> list[str]:
@@ -135,10 +209,10 @@ def matcher(key: str, names: list[str]):
 
 def line_date(path: Path, line: str) -> str:
     m = re.match(r"\s*[-*]\s*(\d{4}-\d{2}-\d{2})", line) or re.match(r"(\d{4}-\d{2}-\d{2})", path.name)
-    return m.group(1) if m else "----------"
+    return m.group(1) if m else ""
 
 
-def mentions(key: str, names: list[str], cutoff: str) -> list[tuple[str, str, int, str]]:
+def mentions(key: str, names: list[str], cutoff: str, replay: bool) -> list[tuple[str, str, int, str]]:
     hit = matcher(key, names)
     files = sorted(JOURNAL.glob("*.md")) + sorted((JOURNAL / "watch").glob("*.md"))
     out = []
@@ -152,8 +226,8 @@ def mentions(key: str, names: list[str], cutoff: str) -> list[tuple[str, str, in
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if line.strip() and hit(line, own):
                 d = line_date(f, line)
-                if d <= cutoff or d.startswith("-"):
-                    out.append((d, str(f), i, line.strip()[:SNIPPET]))
+                if (d and d <= cutoff) or (not d and not replay):
+                    out.append((d or "----------", str(f), i, line.strip()[:SNIPPET]))
     return sorted(out)
 
 
@@ -167,7 +241,6 @@ def shadow(key: str, cutoff: str) -> list[dict]:
 
 
 def heading_part(text: str, label: str) -> str | None:
-    """The part under a heading or bold-label line containing `label`, up to the next heading / bold label."""
     m = re.search(rf"^(?:#+[^\n]*{label}[^\n]*|\*\*[^*\n]*{label}[^*\n]*\*\*[^\n]*)$", text, re.M)
     if not m:
         return None
@@ -193,51 +266,60 @@ def fmt_s(r: dict) -> str:
 
 # --- blocks ------------------------------------------------------------------------------------------------------
 
-def stock_block(key: str, extra: list[str], cutoff: str, today: str) -> tuple[list[str], list[str]]:
-    names = aliases(key, extra)
-    text = watch_text(key)
-    secs = watch_sections(text) if text else {}
-    hyps = hypotheses(text) if text else []
+def falsifiers_for(key: str, names: list[str], cutoff: str, replay: bool) -> list[dict]:
     hit = matcher(key, names)
-    fs = [f for f in falsifiers(cutoff) if hit(f["claim"] + " " + f["condition"], False)]
+    return [f for f in falsifiers(cutoff, replay) if hit(f["claim"] + " " + f["condition"], False)]
+
+
+def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[list[str], list[str]]:
+    names = aliases(key, extra)
+    cut = cutoff if replay else None
+    text = watch_text(key, cut)
+    secs = watch_sections(text) if text else {}
+    hyps = hypotheses(text, cut) if text else []
+    fs = falsifiers_for(key, names, cutoff, replay)
     rows = shadow(key, cutoff)
     open_ids = [h for h, _, op in hyps if op] + [f["id"] for f in fs if is_open(f)]
 
     L = [f"## {key}" + (f"（{'、'.join(names)}）" if names else "")]
     L.append("### 第一层（必读）")
     if text:
-        stamp = "（今天的版本）" if cutoff < today else ""
-        L += [f"#### 档案 journal/watch/{key}.md 现状{stamp}", secs.get("现状", "（无现状）").strip()]
+        if replay:
+            L += [f"#### 档案 journal/watch/{key}.md", "（回放模式：现状只有今天的版本，不显示）"]
+        else:
+            L += [f"#### 档案 journal/watch/{key}.md 现状", secs.get("现状", "（无现状）").strip()]
         L += ["#### 开着的假设"] + ([c for _, c, op in hyps if op] or ["（无）"])
     else:
         L += ["#### 档案", f"（没有 journal/watch/{key}.md：第一次记录）"]
     L += ["#### 开着的证伪项（提到它的）"] + ([fmt_f(f) for f in fs if is_open(f)] or ["（无）"])
     for th in ([] if key.startswith("theme-") else themes_of(key)):
-        t_open = [(h, c) for h, c, op in hypotheses(watch_text(th)) if op]
+        t_open = [(h, c) for h, c, op in hypotheses(watch_text(th, cut), cut) if op]
         open_ids += [h for h, _ in t_open if h not in open_ids]
         L += [f"#### 所属主题 {th} 的开着的假设"] + ([c for _, c in t_open] or ["（无）"])
     if key.startswith("theme-"):
         for m in members(key):
-            m_open = [(h, c) for h, c, op in hypotheses(watch_text(m)) if op]
+            m_open = [(h, c) for h, c, op in hypotheses(watch_text(m, cut), cut) if op]
+            m_fs = [f for f in falsifiers_for(m, aliases(m, []), cutoff, replay) if is_open(f)]
             m_rows = shadow(m, cutoff)
-            open_ids += [h for h, _ in m_open if h not in open_ids]
+            open_ids += [h for h, _ in m_open if h not in open_ids] + [f["id"] for f in m_fs if f["id"] not in open_ids]
             L += [f"#### 成员 {m}：判断 {len(m_rows)} 条，最近：" + (fmt_s(m_rows[-1])[2:] if m_rows else "无")]
-            L += [c for _, c in m_open]
+            L += [c for _, c in m_open] + [fmt_f(f) for f in m_fs]
     L += [f"#### 最近的判断（shadow.csv，最近 {LAST_VERDICTS} 条）"] + ([fmt_s(r) for r in rows[-LAST_VERDICTS:]] or ["（无）"])
     if text:
         timeline = next((v for k, v in secs.items() if k.startswith("事件时间线")), "")
-        entries = [ln for ln in timeline.splitlines() if ln.strip().startswith("-") and line_date(Path("x"), ln) <= cutoff]
+        entries = [ln for ln in timeline.splitlines() if ln.strip().startswith("-")
+                   and (line_date(Path("x"), ln) or "9999") <= cutoff]
         L += [f"#### 事件时间线（共 {len(entries)} 条，最近 {LAST_TIMELINE} 条）"] + entries[-LAST_TIMELINE:]
 
     L.append("### 第二层（相关时读）")
     if text:
         summary = next((v for k, v in secs.items() if k.startswith("长期摘要")), "")
-        L += ["#### 长期摘要", summary.strip() or "（无）"]
+        L += ["#### 长期摘要", "（回放模式：不显示）" if replay else (summary.strip() or "（无）")]
         L += ["#### 已关闭的假设"] + ([c for _, c, op in hyps if not op] or ["（无）"])
     L += ["#### 已结论的证伪项（提到它的）"] + ([fmt_f(f) for f in fs if not is_open(f)] or ["（无）"])
     L += [f"#### 全部判断（shadow.csv，{len(rows)} 条）"] + ([fmt_s(r) for r in rows] or ["（无）"])
 
-    ms = mentions(key, names, cutoff)
+    ms = mentions(key, names, cutoff, replay)
     by_file: dict[str, list[int]] = {}
     for _, f, i, _ in ms:
         by_file.setdefault(f, []).append(i)
@@ -248,8 +330,8 @@ def stock_block(key: str, extra: list[str], cutoff: str, today: str) -> tuple[li
     return L, open_ids
 
 
-def market_block(cutoff: str) -> tuple[list[str], list[str]]:
-    fs = falsifiers(cutoff)
+def market_block(cutoff: str, replay: bool) -> tuple[list[str], list[str]]:
+    fs = falsifiers(cutoff, replay)
     opened = [f for f in fs if is_open(f)]
     L = ["## market", "### 第一层（必读）", "#### 开着的证伪项（每一条都要在记忆复核表里写本次状态）"]
     L += [fmt_f(f) for f in opened] or ["（无）"]
@@ -260,8 +342,8 @@ def market_block(cutoff: str) -> tuple[list[str], list[str]]:
     part = heading_part(h.read_text(encoding="utf-8"), "下周日历") if h else None
     L += [f"#### 上一份周复盘 {h or '（无）'}：下周日历", part or "⚠️ 没找到「下周日历」一节"]
     idx = JOURNAL / "watch" / "INDEX.md"
-    if idx.exists():
-        L += ["#### 观察索引（今天的版本）",
+    if idx.exists() and not replay:
+        L += ["#### 观察索引",
               "\n".join(ln for ln in idx.read_text(encoding="utf-8").splitlines() if ln.startswith("|"))]
     closed = [f for f in fs if not is_open(f)]
     L += [f"### 第二层：已结论的证伪项（{len(closed)} 条，最近 10 条）"]
@@ -269,26 +351,35 @@ def market_block(cutoff: str) -> tuple[list[str], list[str]]:
     return L, [f["id"] for f in opened]
 
 
-def build(keys: list[str], alias: dict[str, list[str]], cutoff: str, now: datetime) -> tuple[str, Path]:
-    today = now.date().isoformat()
-    body, open_ids = [], []
+def build(keys: list[str], alias: dict[str, list[str]], cutoff: str, stamp: datetime,
+          run_id: str | None = None) -> tuple[str, Path, str]:
+    today = stamp.date().isoformat()
+    replay = cutoff < today
+    run_id = run_id or f"{stamp:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+    body, open_ids, by_key = [], [], []
     for k in keys:
-        lines, ids = market_block(cutoff) if k == "market" else stock_block(k, alias.get(k, []), cutoff, today)
+        lines, ids = market_block(cutoff, replay) if k == "market" else stock_block(k, alias.get(k, []), cutoff, replay)
         body += lines + [""]
         open_ids += [i for i in ids if i not in open_ids]
+        by_key.append(f"{k}={' '.join(ids) or '无'}")
     text = "\n".join(body)
-    head = [f"# 回忆包（截至 {cutoff}）", f"keys: {', '.join(keys)}", f"open_ids: {', '.join(open_ids) or '无'}",
-            f"generated_at: {now.isoformat(timespec='seconds')}", f"cutoff: {cutoff}",
+    head = [f"# 回忆包（{'回放，截至 ' + cutoff if replay else '截至 ' + cutoff}）", f"run_id: {run_id}",
+            f"mode: {'replay' if replay else 'live'}", f"keys: {', '.join(keys)}",
+            f"open_ids: {', '.join(open_ids) or '无'}", f"open_ids_by_key: {'; '.join(by_key)}",
+            f"generated_at: {stamp.isoformat(timespec='seconds')}", f"cutoff: {cutoff}",
             f"sha256: {hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}", "",
             "读法：先第一层，再按需要读第二、三层；先写下冻结的假设和削弱条件，再独立看今天的新证据，最后比较。"
-            "open_ids 每一条都要在笔记的「记忆复核」表里写本次状态、新证据和影响。", ""]
+            "笔记写 `run_id：" + run_id + "`，记忆复核表覆盖本笔记对象的 open_ids；所有写入用 analyst_record --run " + run_id + "。",
+            "---", ""]
     name = "-".join(k.replace("/", "_") for k in keys)[:80]
-    path = JOURNAL / "data" / f"recall_{cutoff}_{now:%H%M%S}_{name}.md"
-    n = 1
-    while path.exists():
-        n += 1
-        path = path.with_name(f"recall_{cutoff}_{now:%H%M%S}-{n}_{name}.md")
-    return "\n".join(head) + text, path
+    path = JOURNAL / "data" / f"recall_{cutoff}_{stamp:%H%M%S}-{run_id[-4:]}_{name}.md"
+    return "\n".join(head) + text, path, run_id
+
+
+def body_hash(pack: str) -> str | None:
+    """sha256 (16 hex) of everything after the header's `---` line; None when the pack has no such line."""
+    i = pack.find("\n---\n")
+    return hashlib.sha256(pack[i + 5:].encode("utf-8")).hexdigest()[:16] if i >= 0 else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -296,19 +387,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("keys", nargs="+", help="tickers, watch file stems (theme-pqc) or 'market'")
     ap.add_argument("--alias", action="append", default=[], help="KEY=Company name (repeatable)")
     ap.add_argument("--cutoff", "--date", dest="cutoff", default=None,
-                    help="YYYY-MM-DD: only what the journal held on or before this date (default today)")
+                    help="YYYY-MM-DD; before today = replay mode (only what was known then)")
     a = ap.parse_args(argv)
-    now = datetime.now().astimezone()
-    cutoff = a.cutoff or now.date().isoformat()
+    stamp = datetime.now().astimezone()
+    cutoff = a.cutoff or stamp.date().isoformat()
     alias: dict[str, list[str]] = {}
     for s in a.alias:
         k, _, v = s.partition("=")
         alias.setdefault(k.strip().upper(), []).append(v.strip())
     keys = [k if k == "market" or k.startswith("theme-") else k.upper() for k in a.keys]
-    text, path = build(keys, alias, cutoff, now)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    print(path)
+    for _ in range(5):
+        text, path, run_id = build(keys, alias, cutoff, stamp)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(path, "x", encoding="utf-8") as f:     # exclusive: two runs never share a file
+                f.write(text)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise SystemExit("could not create a unique recall file")
+    with rec.locked():
+        head = dict(ln.split(": ", 1) for ln in text.split("\n---\n", 1)[0].splitlines()[1:] if ": " in ln)
+        rec.log_event(run_id, "recall", keys=keys, path=str(path), cutoff=cutoff, mode=head.get("mode"),
+                      sha256=body_hash(text), open_ids=head.get("open_ids", ""))
+    print(f"run_id: {run_id}\n{path}")
     return 0
 
 

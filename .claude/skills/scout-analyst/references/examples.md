@@ -56,7 +56,7 @@ These illustrate how different questions use the same dated snapshot. Treat all 
 
 数据时间：休市（周六 12-05）；Scout 数据 12-04 收盘
 
-记忆：journal/data/recall_2026-12-05_100412_DIS.md；12-02 判为保留（突破回踩信号），之后相对 SPY 又 +1.1%，假设未变
+记忆：journal/data/recall_2026-12-05_100412-3f2a_DIS.md；run_id：20261205-100412-3f2a；12-02 判为保留（突破回踩信号），之后相对 SPY 又 +1.1%，假设未变
 
 **记忆复核**
 | 编号 | 本次状态 | 新证据 | 对原判断的影响 |

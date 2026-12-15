@@ -81,7 +81,8 @@ catalyst and show both theme and ticker counts. Report pending, unscorable and c
 20 closed observations per group show distributions and examples. Any apparent edge remains exploratory until
 checked prospectively with enough independent events, regardless of the number of tickers.
 
-**Memory upkeep (H owns it; the 07:40 watch update only appends timeline lines).** Close hypotheses past their
+**Memory upkeep (H owns it; the 07:40 watch update — format W — only appends timeline lines, INDEX fields and
+new watch files, all through `analyst_record --run`).** Close hypotheses past their
 window with `analyst_record hypothesis close` (outcome per type: 经营 / 定价 / 价格 judged separately), score the
 shadow rows that matured, and on the first Saturday of a month (or when a timeline reaches back more than ~60
 sessions) condense the older timeline into each watch file's 长期摘要 — what was believed, what happened, which

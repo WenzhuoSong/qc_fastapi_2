@@ -140,8 +140,9 @@ not be settled now. Under the table one line: `先查 X：…`.
 
 ## 6. Record
 
-Every table row goes into `journal/shadow.csv` (SKILL.md Step 4) with `origin` and `scout_signal_at_discovery`;
-a theme gets one row per stock, all with the same `catalyst` (`主题:<名称>`), so scoring can count it once.
+Every table row goes into `journal/shadow.csv` through `analyst_record --run <run_id> shadow add` (SKILL.md Step 4)
+with `origin` and `scout_signal_at_discovery`; a theme gets one row per member stock, all with `--theme
+theme-<name>` (and the same `catalyst` `主题:<名称>`), never an extra row for the theme, so scoring counts it once.
 An outside discovery also needs, frozen at `judged_at`: the hypothesis, the observation window, the benchmark
 chosen in advance (sector ETF, else SPY) and the verification condition (`note`). Identify separately which
 condition tests the business and which tests price behaviour or whether an order could fill (opportunity §4).

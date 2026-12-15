@@ -48,32 +48,44 @@ across at least three of the last five aligned annual observations, positive pri
 below 50% YoY (a spike flag, not proof of a one-off), and revenue CAGR of at least 3% over the matching horizon.
 Report coverage by horizon and independently verify top rows, including split and share-class basis.
 
-`scout/jobs/analyst_check.py <A–H> <note> [--section HH:MM]` checks the note's last `## HH:MM（纽约）…` section (or the
-one named) against the format's required steps: labels in order; E table columns, row keys (ticker or `theme-…`),
-市场 / 新闻 / 产业 / 判断 per candidate, §3a on 深评 rows, the valuation path, the 先查 lines, today's shadow rows;
-F's dated horizon; G's nine lines (one per line, each marked), verdict-consistent marks and sizing; C's numbered
-falsifier written today and cited; B's no-change line only after an earlier full section. For every format but B:
-the 「记忆：」 line citing a recall pack of the note's date with `keys` / `open_ids`, covering the note's stock(s) or
-`market`; a 「记忆复核」 table with a legal state, new evidence and an effect for every open id; for E / F / G a
-watch-file timeline line dated today, and a watch file for each 值得深评 / 支持 lead. Exit 1 when anything is
-missing. `--hook` is the Stop hook (reads `last_assistant_message`; every `skill 核对` line must match the real
-N/N; failures excused only by name in 「未做（<step>：reason）」, never data time, sources or the recall pack; after
-three blocks the answer goes out with a `systemMessage` warning). Structural only. No database or network.
+`scout/jobs/analyst_check.py <A–H|W> <note> [--section HH:MM]` checks the note's last `## HH:MM（纽约）…` section (or
+the one named) against the format's required steps: labels in order; E table columns, row keys (ticker or
+`theme-…`), a formal research label per row (negations such as 不支持 are not labels), 市场 / 新闻 / 产业 / 判断 per
+candidate, §3a on 深评 rows, the valuation path, the 先查 lines, this run's shadow rows (a theme by `theme_key`);
+F's dated horizon; G's nine lines (one per line, each marked), verdict-consistent marks, for 符合计划 no pending
+plan parameter (broker cash / holdings may be pending), shares and a stop price; C: this run's new falsifiers, all
+cited in 明天验证什么; B's no-change line only after a full B section. For every format but B, the run binding:
+「记忆：」 with a recall pack and its `run_id`; the pack unaltered (sha256 and open ids equal to the logged recall);
+covering the note's objects; cited by no other section (F / G batch packs: one note file per stock); a 「记忆复核」
+table for this note's open ids with a state legal for the id's kind, new evidence and an effect; for E / F / G a
+timeline line written by this run on each object's watch file, and a watch file for each 值得深评 / 支持 lead. W
+(`journal/watch/INDEX.md`): stamped by a run that recalled first, every 持仓 and due file updated by it. Exit 1 when
+anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
+line and matching the real N/N; the answer needs its data-time line; every stock of a cited recall run needs its
+own line (F / G); failures excused only by name with a reason in 「未做（<step>：reason）」, never data time, sources
+or 记忆; after three blocks the answer goes out with a `systemMessage` warning). Structural only.
 
 `scout/jobs/analyst_recall.py <KEY ...> [--alias KEY=Name] [--cutoff YYYY-MM-DD]` (keys: tickers, `theme-<name>`,
-`market`) writes a new snapshot `journal/data/recall_<date>_<HHMMSS>_<keys>.md` (never overwritten; header
-`keys`, `open_ids`, `generated_at`, `cutoff`, `sha256`) from `journal/` alone, in three layers: 1 必读 (现状, open
+`market`) starts a run: prints `run_id` and writes a new snapshot `journal/data/recall_<date>_<HHMMSS>-<id>_<keys>.md`
+(created exclusively; header `run_id`, `mode`, `keys`, `open_ids`, `open_ids_by_key`, `generated_at`, `cutoff`,
+`sha256` of the body) and a `recall` event in `journal/record_log.jsonl`. Three layers: 1 必读 (现状, open
 hypotheses incl. the themes the stock belongs to, open falsifiers naming it, last verdicts and timeline lines),
-2 相关 (长期摘要, closed hypotheses and falsifiers, every shadow verdict; a theme adds its members' verdicts and
-open hypotheses), 3 追溯 (an index of every earlier note line mentioning the ticker or company name, the newest
-quoted). `market`: every open falsifier, the last close note's 明天验证什么 and the last weekly's 下周日历 (by
-heading; a missing heading is a ⚠️ warning), the watch index. `--cutoff` drops notes, timeline lines, shadow rows
-and falsifiers after the date (the watch file's 现状 stays today's, marked). One-letter tickers match only as a
-word of their own (not S&P).
+2 相关 (长期摘要, closed hypotheses and falsifiers, every shadow verdict; a theme adds each member's verdicts, open
+hypotheses and open falsifiers), 3 追溯 (an index of every earlier note line mentioning the ticker or company name,
+the newest quoted). `market`: every open falsifier, the last close note's 明天验证什么 and the last weekly's 下周日历
+(by heading; a missing heading is a ⚠️ warning), the watch index. **Replay** (`--cutoff` before today): only what
+was known on that date — notes and dated lines up to it, hypotheses frozen by then (closed later = open),
+falsifiers written by then with their state from the event log (older rows: the dated fragments of the result);
+现状, 长期摘要 and the index are left out. It cannot see a note edited after its date. One-letter tickers match
+only as a word of their own (not S&P).
 
-`scout/jobs/analyst_record.py` is the only writer of ids: `falsifier add --written MM-DD --kind 事实|解释|预期
---claim --condition --due` (预期 needs a threshold or date), `falsifier update F### --state --result` (states by kind;
-an explanation is never 成立), `hypothesis add KEY --type 经营|定价|价格 --text --weakens [--window --benchmark
+`scout/jobs/analyst_record.py --run <run_id> …` is the only writer: `falsifier add --written MM-DD --kind
+事实|解释|预期 --claim` with `--condition --due` (事实 / 解释) or `--direction --threshold --benchmark --deadline
+YYYY-MM-DD` (预期; threshold with a number), `falsifier update F### --state --result` (states by kind; an
+explanation is never 成立), `hypothesis add KEY --type 经营|定价|价格 --text --weakens [--window --benchmark
 --evidence]` (价格 needs window and benchmark), `hypothesis close H-KEY-n --outcome 成立|削弱|被证伪|过期 --note`,
 `timeline KEY --text [--date]` (duplicates ignored), `watch new KEY --title --kind 个股|主题 --direction --status
---source --plan --next [--window --members]` (adds the INDEX row). One file lock, atomic replace.
+--source --plan --next [--window --members]` (file and INDEX row prepared together), `index KEY [--status
+--direction --plan --next]` and `index stamp --text "…"`, `shadow add --ticker T [--theme theme-x] --depth --verdict
+[--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]`. One file
+lock, atomic replace, every write logged with its run.

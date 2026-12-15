@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from scout.jobs import analyst_recall as ar
+from scout.jobs import analyst_record as rec
 
 FALSIFIERS = """# 证伪条件记录
 
@@ -71,12 +72,14 @@ class AnalystRecallTests(unittest.TestCase):
         (j / "2026-12-12.md").write_text("# 收盘\n**明天验证什么**\n- 看 F003\n**来源**\n", encoding="utf-8")
         (j / "2026-12-06-weekly.md").write_text("## 证伪记录\n- **从下周起**：新条目分类。\n## 下周日历（新加坡时间）\n"
                                                 "- CPI\n## 配置\n", encoding="utf-8")
-        self.patch = mock.patch.object(ar, "JOURNAL", j)
-        self.patch.start()
+        self.ps = [mock.patch.object(ar, "JOURNAL", j), mock.patch.object(rec, "JOURNAL", j)]
+        for p in self.ps:
+            p.start()
         self.j = j
 
     def tearDown(self):
-        self.patch.stop()
+        for p in self.ps:
+            p.stop()
         self.tmp.cleanup()
 
     def test_falsifier_ids_open_states_and_cutoff(self):
@@ -86,9 +89,12 @@ class AnalystRecallTests(unittest.TestCase):
         self.assertEqual([f["id"] for f in ar.falsifiers("2026-12-10")], ["F001", "F002"])
 
     def test_stock_pack_layers_open_ids_and_old_notes(self):
-        text, path = ar.build(["ULTA"], {}, "2026-12-15", NOW)
-        self.assertEqual(path.name, "recall_2026-12-15_103100_ULTA.md")
-        self.assertIn("open_ids: H-ULTA-2, F003, H-theme-retail-1", text)     # the theme it belongs to
+        text, path, run = ar.build(["ULTA"], {}, "2026-12-15", NOW)
+        self.assertRegex(path.name, r"^recall_2026-12-15_103100-[0-9a-f]{4}_ULTA\.md$")
+        self.assertIn(f"run_id: {run}", text)
+        self.assertIn("open_ids: H-ULTA-2, F003, H-theme-retail-1", text)
+        self.assertIn("open_ids_by_key: ULTA=H-ULTA-2 F003 H-theme-retail-1", text)
+        self.assertEqual(ar.body_hash(text), text.split("sha256: ")[1][:16])     # the theme it belongs to
         self.assertLess(text.index("第一层"), text.index("第二层"))
         self.assertIn("两次看多", text.split("### 第二层")[1])                 # long-term summary
         self.assertIn("H-ULTA-1", text.split("#### 已关闭的假设")[1])
@@ -97,18 +103,18 @@ class AnalystRecallTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^sha256: [0-9a-f]{16}$")
 
     def test_theme_pack_carries_members_open_ids(self):
-        text, _ = ar.build(["theme-retail"], {}, "2026-12-15", NOW)
+        text, _, _ = ar.build(["theme-retail"], {}, "2026-12-15", NOW)
         self.assertIn("open_ids: H-theme-retail-1, H-ULTA-2", text)
         self.assertEqual(ar.members("theme-retail"), ["ULTA", "XRT"])
         self.assertEqual(ar.themes_of("ULTA"), ["theme-retail"])
 
     def test_one_letter_ticker_skips_sp500(self):
-        text, _ = ar.build(["S"], {}, "2026-12-15", NOW)
+        text, _, _ = ar.build(["S"], {}, "2026-12-15", NOW)
         self.assertIn("F002", text.split("open_ids:")[1].splitlines()[0])
         self.assertNotIn("S&P 500", text)
 
     def test_market_pack_reads_sections_by_heading(self):
-        text, _ = ar.build(["market"], {}, "2026-12-15", NOW)
+        text, _, _ = ar.build(["market"], {}, "2026-12-15", NOW)
         self.assertIn("open_ids: F002, F003", text)
         self.assertIn("看 F003", text)                    # latest close note's 明天验证什么
         self.assertIn("CPI", text)                        # the calendar, not the "从下周起" line
@@ -116,14 +122,38 @@ class AnalystRecallTests(unittest.TestCase):
 
     def test_missing_heading_is_a_warning_not_a_stand_in(self):
         (self.j / "2026-12-06-weekly.md").write_text("- **从下周起**：新条目分类。\n", encoding="utf-8")
-        text, _ = ar.build(["market"], {}, "2026-12-15", NOW)
+        text, _, _ = ar.build(["market"], {}, "2026-12-15", NOW)
         self.assertIn("⚠️ 没找到「下周日历」一节", text)
 
     def test_cutoff_hides_later_notes(self):
-        text, _ = ar.build(["market"], {}, "2026-12-11", NOW)
+        text, _, _ = ar.build(["market"], {}, "2026-12-11", NOW)
         self.assertIn("看 HYG", text)
         self.assertNotIn("看 F003", text)
         self.assertNotIn("F003｜", text)
+        self.assertIn("mode: replay", text)
+
+    def test_replay_has_no_future_information(self):
+        (self.j / "falsifiers.md").write_text(FALSIFIERS.replace(
+            "| F002 | 12-06 | 预期：S 12-04 的 +20% 不会持续 | 到 2027-01-05 跑赢 IGV | 2027-01-05 | 开着 | |",
+            "| F002 | 12-06 | 预期：S 12-04 的 +20% 不会持续 | 到 2027-01-05 跑赢 IGV | 2027-01-05 | 被证伪 | 12-09：财报后跑赢 IGV 12% |"),
+            encoding="utf-8")
+        (self.j / "2026-11-20.md").write_text("x\n", encoding="utf-8")     # the journal starts in 2026
+        self.assertEqual([f["id"] for f in ar.falsifiers("2026-11-30", replay=True)], ["F001"])   # December rows are later
+        f2 = {f["id"]: f for f in ar.falsifiers("2026-12-08", replay=True)}["F002"]
+        self.assertEqual((ar.is_open(f2), f2["result"]), (True, ""))                       # the 12-09 verdict is later
+        text, _, _ = ar.build(["ULTA"], {}, "2026-12-01", NOW)
+        self.assertNotIn("H-ULTA-2", text.split("open_ids:")[1].splitlines()[0])            # frozen 12-06
+        self.assertNotIn("两次看多", text)                                                  # summary: today's only
+        self.assertNotIn("Q3 财报", text)                                                   # timeline 12-03
+        rec.falsifier_update("20261215-000000-aaaa", "F003", "出现反证", "12-15：XRT 涨")
+        f3 = {f["id"]: f for f in ar.falsifiers("2026-12-14", replay=True)}["F003"]
+        self.assertEqual(f3["state"], "开着")                                               # logged on 12-15+ (today)
+
+    def test_closed_after_cutoff_counts_as_open(self):
+        (self.j / "watch" / "ULTA.md").write_text(WATCH.replace(
+            "旧的假设。结果：成立（10-30）", "旧的假设。\n\n**结果**：成立（2026-12-10）：x"), encoding="utf-8")
+        hyps = {h: op for h, _, op in ar.hypotheses((self.j / "watch" / "ULTA.md").read_text(encoding="utf-8"), "2026-12-08")}
+        self.assertEqual(hyps, {"H-ULTA-2": True, "H-ULTA-1": True})
 
     def test_snapshots_are_never_overwritten(self):
         with mock.patch.object(ar, "datetime") as dt, mock.patch("sys.stdout"):
@@ -132,6 +162,7 @@ class AnalystRecallTests(unittest.TestCase):
             self.assertEqual(ar.main(["ULTA"]), 0)
         files = sorted((self.j / "data").glob("recall_*ULTA.md"))
         self.assertEqual(len(files), 2)
+        self.assertEqual(len([e for e in rec.events() if e["op"] == "recall"]), 2)
 
 
 if __name__ == "__main__":

@@ -1,46 +1,58 @@
-"""Write the analyst's memory: ids, states and watch files, under one lock (analyst tool).
+"""Write the analyst's memory: ids, states, shadow rows and watch files, under one lock, with an event log.
 
-    .venv/bin/python -m scout.jobs.analyst_record falsifier add --written 12-16 --kind 预期 \\
-        --claim "S 的 +20% 不会持续跑赢 IGV" --condition "到 2027-01-05 跑赢 IGV 超过 5 个百分点" --due 2027-01-05
-    .venv/bin/python -m scout.jobs.analyst_record falsifier update F013 --state 开着 --result "12-16：相对 IGV +1.2%"
-    .venv/bin/python -m scout.jobs.analyst_record hypothesis add ULTA --type 经营 --text "…" --weakens "…" \\
-        --window "20 个交易日，至 2027-01-14" --benchmark XRT
-    .venv/bin/python -m scout.jobs.analyst_record hypothesis close H-ULTA-1 --outcome 削弱 --note "…"
-    .venv/bin/python -m scout.jobs.analyst_record timeline ULTA --text "收盘 631.53 … → 对 H-ULTA-1：无关"
-    .venv/bin/python -m scout.jobs.analyst_record watch new CHWY --title Chewy --kind 个股 --direction 看多 \\
-        --status 活跃 --source "EDGAR 8-K 2.02" --plan "计划未覆盖" --next 2026-12-20 [--members "A、B"]
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> falsifier add --written 12-16 --kind 预期 \\
+        --claim "S 的 +20% 不会持续" --direction 不跑赢 --threshold "超过 5 个百分点" --benchmark IGV --deadline 2027-01-05
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> falsifier add --written 12-16 --kind 解释 \\
+        --claim "…" --condition "…" --due 12-18
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> falsifier update F013 --state 开着 --result "12-16：…"
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> hypothesis add ULTA --type 经营 --text "…" --weakens "…"
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> hypothesis close H-ULTA-1 --outcome 削弱 --note "…"
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> timeline ULTA --text "… → 对 H-ULTA-1：无关"
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> watch new CHWY --title Chewy --kind 个股 ...
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> index ULTA --status 持仓 --next 2026-12-17
+    .venv/bin/python -m scout.jobs.analyst_record --run <run_id> shadow add --ticker SAIC --theme theme-govit \\
+        --origin "peer report" --depth 深评 --verdict 保留 --main-reason "…" [--field rule=… ...]
 
-Every write takes `journal/.analyst_record.lock`, reads the file fresh, and replaces it atomically, so scheduled
-runs and a live session cannot hand out the same id or lose each other's lines. Ids are the highest existing + 1 and
-never reused. States are checked by kind (user's decision 2026-12-16, after the review): an explanation is never
-"成立" — 获得支持 / 与观察一致 / 出现反证 / 无法区分 / 证据不足; only 预期 lines (direction, threshold, deadline in
-advance) take 成立 / 被证伪 / 过期 and count toward a hit rate; 事实 lines are 属实 / 不属实. Hypotheses carry a type
-— 经营 (does the business do it), 定价 (did the market under-price it against frozen expectations), 价格 (relative
-return in a window vs a benchmark) — judged separately. Prints the id or the file written.
+`--run` is the run id printed by `analyst_recall` (one per analysis); every write records it. Every write takes
+`journal/.analyst_record.lock`, reads the files fresh, replaces them atomically, and appends one event to
+`journal/record_log.jsonl` (time, run id, operation, id, key, fields). The log is append-only: it is what
+`analyst_check` uses to see what this run actually wrote, and what `analyst_recall --cutoff` uses to rebuild a
+falsifier's state as it stood on a date. Ids are the highest existing + 1 and never reused.
+
+States are checked by kind (user's decision 2026-12-16): an explanation is never 成立 — 获得支持 / 与观察一致 /
+出现反证 / 无法区分 / 证据不足; a 预期 line is written with direction, threshold, benchmark and an ISO deadline in
+advance and takes 成立 / 被证伪 / 过期 (only these count toward a hit rate); 事实 lines are 属实 / 不属实. Hypotheses
+are typed 经营 / 定价 / 价格. Shadow rows add `theme_key` and `run_id` columns (older rows keep them empty): a theme
+is one row per member stock with the same `theme_key`, so scoring counts the theme once.
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
+import io
+import json
 import os
 import re
 import sys
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 JOURNAL = Path("journal")
 KINDS = ("事实", "解释", "预期")
+INTERIM = {"开着"}
 STATES = {
     "事实": {"开着", "属实", "不属实"},
     "解释": {"开着", "获得支持", "与观察一致", "出现反证", "无法区分", "证据不足"},
     "预期": {"开着", "成立", "被证伪", "过期"},
 }
-LEGACY_STATES = {"开着", "成立", "被证伪", "过期", "部分成立", "获得支持", "出现反证", "证据不足"}
+LEGACY_STATES = {"开着", "成立", "被证伪", "过期", "部分成立", "获得支持", "出现反证", "证据不足", "与观察一致"}
 HYP_TYPES = ("经营", "定价", "价格")
 HYP_OUTCOMES = ("成立", "削弱", "被证伪", "过期")
-WATCH_SECTIONS = ("现状", "长期摘要", "开着的假设", "事件时间线（只追加）", "已关闭")
+SHADOW_EXTRA = ("theme_key", "run_id")
+INDEX_FIELDS = {"direction": 2, "status": 3, "plan": 5, "next": 6}
 
 
 @contextmanager
@@ -61,8 +73,38 @@ def write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def today() -> str:
-    return datetime.now().astimezone().date().isoformat()
+def now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def log_event(run: str | None, op: str, **fields) -> None:
+    """Append one event (caller holds the lock)."""
+    if not run:
+        raise SystemExit("--run <run_id> is required (the id analyst_recall printed for this analysis)")
+    with open(JOURNAL / "record_log.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": now().isoformat(timespec="seconds"), "run_id": run, "op": op, **fields},
+                           ensure_ascii=False) + "\n")
+
+
+def events(run: str | None = None) -> list[dict]:
+    path = JOURNAL / "record_log.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if run is None or e.get("run_id") == run:
+            out.append(e)
+    return out
+
+
+def clean(name: str, v: str) -> str:
+    if not v.strip() or "|" in v or "\n" in v:
+        raise SystemExit(f"--{name} must be non-empty, one line, without '|'")
+    return v.strip()
 
 
 # --- falsifiers --------------------------------------------------------------------------------------------------
@@ -72,14 +114,24 @@ def kind_of(claim: str) -> str | None:
     return m.group(1) if m else None
 
 
-def falsifier_add(written: str, kind: str, claim: str, condition: str, due: str) -> str:
+def falsifier_add(run: str, written: str, kind: str, claim: str, condition: str = "", due: str = "",
+                  direction: str = "", threshold: str = "", benchmark: str = "", deadline: str = "") -> str:
     if kind not in KINDS:
         raise SystemExit(f"--kind must be one of {KINDS}")
-    for name, v in (("claim", claim), ("condition", condition), ("due", due), ("written", written)):
-        if not v.strip() or "|" in v:
-            raise SystemExit(f"--{name} must be non-empty and contain no '|'")
-    if kind == "预期" and not re.search(r"\d", condition):
-        raise SystemExit("a 预期 line needs a threshold or date in --condition, written in advance")
+    claim, written = clean("claim", claim), clean("written", written)
+    if kind == "预期":
+        for n, v in (("direction", direction), ("threshold", threshold), ("benchmark", benchmark), ("deadline", deadline)):
+            clean(n, v)
+        if not re.search(r"\d", threshold):
+            raise SystemExit("--threshold needs a number (e.g. 超过 5 个百分点)")
+        try:
+            date.fromisoformat(deadline)
+        except ValueError:
+            raise SystemExit("--deadline must be YYYY-MM-DD") from None
+        condition = f"方向：{direction}；阈值：{threshold}；基准：{benchmark}；期限：{deadline}"
+        due = deadline
+    else:
+        condition, due = clean("condition", condition), clean("due", due)
     path = JOURNAL / "falsifiers.md"
     with locked():
         text = path.read_text(encoding="utf-8")
@@ -90,11 +142,13 @@ def falsifier_add(written: str, kind: str, claim: str, condition: str, due: str)
         last = max((i for i, ln in enumerate(lines) if ln.startswith("|")), default=len(lines) - 1)
         lines.insert(last + 1, row)
         write_atomic(path, "\n".join(lines) + "\n")
+        log_event(run, "falsifier.add", id=fid, kind=kind, written=written, claim=claim, condition=condition, due=due)
     return fid
 
 
-def falsifier_update(fid: str, state: str, result: str) -> str:
+def falsifier_update(run: str, fid: str, state: str, result: str) -> str:
     path = JOURNAL / "falsifiers.md"
+    result = clean("result", result)
     with locked():
         lines = path.read_text(encoding="utf-8").splitlines()
         for i, ln in enumerate(lines):
@@ -105,12 +159,11 @@ def falsifier_update(fid: str, state: str, result: str) -> str:
                 allowed = STATES[kind] if kind else LEGACY_STATES
                 if state not in allowed:
                     raise SystemExit(f"{fid} is {kind or 'an unlabelled line'}: state must be one of {sorted(allowed)}")
-                if "|" in result:
-                    raise SystemExit("--result must contain no '|'")
                 cells[5] = state
-                cells[6] = "；".join(x for x in (cells[6], result.strip()) if x)
+                cells[6] = "；".join(x for x in (cells[6], result) if x)
                 lines[i] = "| " + " | ".join(cells[:7]) + " |"
                 write_atomic(path, "\n".join(lines) + "\n")
+                log_event(run, "falsifier.update", id=fid, state=state, result=result)
                 return fid
     raise SystemExit(f"{fid} not found in {path}")
 
@@ -141,7 +194,8 @@ def strip_none(body: str) -> str:
     return re.sub(r"^（无）\s*$\n?", "", body, flags=re.M)
 
 
-def hypothesis_add(key: str, htype: str, text: str, weakens: str, window: str, benchmark: str, evidence: str) -> str:
+def hypothesis_add(run: str, key: str, htype: str, text: str, weakens: str, window: str = "", benchmark: str = "",
+                   evidence: str = "") -> str:
     if htype not in HYP_TYPES:
         raise SystemExit(f"--type must be one of {HYP_TYPES}")
     if htype == "价格" and not (window.strip() and benchmark.strip()):
@@ -153,19 +207,22 @@ def hypothesis_add(key: str, htype: str, text: str, weakens: str, window: str, b
         full = path.read_text(encoding="utf-8")
         nums = [int(n) for n in re.findall(rf"\*\*假设\s+H-{re.escape(key)}-(\d+)", full)]
         hid = f"H-{key}-{(max(nums) if nums else 0) + 1}"
-        stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        stamp = now().strftime("%Y-%m-%d %H:%M")
         chunk = (f"**假设 {hid}｜{htype}**（{stamp} 冻结）：{text}\n\n"
                  + (f"**已核实证据**：{evidence}\n\n" if evidence else "")
                  + f"**什么结果会削弱它**：{weakens}\n\n"
                  + (f"**观察期限**：{window}" + (f"；基准：{benchmark}" if benchmark else "") + "\n\n" if window else ""))
         head, secs = split_sections(full)
         i = section_index(secs, "开着的假设")
-        secs[i] = (secs[i][0], strip_none(secs[i][1]).rstrip("\n") + ("\n" if secs[i][1].strip() else "") + "\n" + chunk)
+        body = strip_none(secs[i][1]).strip()
+        secs[i] = (secs[i][0], (body + "\n\n" if body else "") + chunk)
         write_atomic(path, join_sections(head, secs))
+        log_event(run, "hypothesis.add", id=hid, key=key, type=htype, text=text, weakens=weakens, window=window,
+                  benchmark=benchmark)
     return hid
 
 
-def hypothesis_close(hid: str, outcome: str, note: str) -> str:
+def hypothesis_close(run: str, hid: str, outcome: str, note: str) -> str:
     if outcome not in HYP_OUTCOMES:
         raise SystemExit(f"--outcome must be one of {HYP_OUTCOMES}")
     m = re.fullmatch(r"H-(.+)-\d+", hid)
@@ -185,58 +242,129 @@ def hypothesis_close(hid: str, outcome: str, note: str) -> str:
         rest = (body[: hm.start()] + body[end:]).strip()
         secs[i] = (secs[i][0], (rest or "（无）") + "\n\n")
         closed = strip_none(secs[j][1]).strip()
-        secs[j] = (secs[j][0], (closed + "\n\n" if closed else "") + f"{chunk}\n\n**结果**：{outcome}（{today()}）：{note}\n")
+        day = now().date().isoformat()
+        secs[j] = (secs[j][0], (closed + "\n\n" if closed else "") + f"{chunk}\n\n**结果**：{outcome}（{day}）：{note}\n")
         write_atomic(path, join_sections(head, secs))
+        log_event(run, "hypothesis.close", id=hid, key=m.group(1), outcome=outcome, note=note)
     return hid
 
 
-def timeline(key: str, text: str, day: str | None) -> str:
+def timeline(run: str, key: str, text: str, day: str | None) -> str:
     path = watch_path(key)
-    line = f"- {day or today()} {text.strip()}"
+    line = f"- {day or now().date().isoformat()} {clean('text', text)}"
     with locked():
         if not path.exists():
             raise SystemExit(f"{path} does not exist: create it with `watch new {key}` first")
         head, secs = split_sections(path.read_text(encoding="utf-8"))
         i = section_index(secs, "事件时间线")
-        if line in secs[i][1].splitlines():
-            return str(path)
-        secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
-        write_atomic(path, join_sections(head, secs))
+        if line not in secs[i][1].splitlines():
+            secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
+            write_atomic(path, join_sections(head, secs))
+        log_event(run, "timeline", key=key, line=line)
     return str(path)
 
 
-def watch_new(key: str, title: str, kind: str, direction: str, status: str, source: str, plan: str,
+def watch_new(run: str, key: str, title: str, kind: str, direction: str, status: str, source: str, plan: str,
               window: str, nxt: str, members: str) -> str:
     path = watch_path(key)
     with locked():
         if path.exists():
             raise SystemExit(f"{path} exists")
         path.parent.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
-        now = [f"- 发现来源：{source}", f"- 计划状态：{plan}", f"- 观察期限：{window or '待定'}", f"- 下次检查：{nxt}"]
+        stamp = now().strftime("%Y-%m-%d %H:%M")
+        cur = [f"- 发现来源：{source}", f"- 计划状态：{plan}", f"- 观察期限：{window or '待定'}", f"- 下次检查：{nxt}"]
         if members:
-            now.insert(0, f"- 成员：{members}")
+            cur.insert(0, f"- 成员：{members}")
         name = f"主题：{title}（{members}）" if kind == "主题" else f"{key}（{title}）"
         text = (f"# {name}\n\n类型：{kind}｜方向：{direction}｜状态：{status}｜首次记录：{stamp}\n\n## 现状\n"
-                + "\n".join(now) + "\n\n## 长期摘要\n（无）\n\n## 开着的假设\n（无）\n\n## 事件时间线（只追加）\n"
-                + f"- {today()} 建档\n\n## 已关闭\n（无）\n")
-        write_atomic(path, text)
+                + "\n".join(cur) + "\n\n## 长期摘要\n（无）\n\n## 开着的假设\n（无）\n\n## 事件时间线（只追加）\n"
+                + f"- {now().date().isoformat()} 建档\n\n## 已关闭\n（无）\n")
         idx = JOURNAL / "watch" / "INDEX.md"
+        new_idx = None
         if idx.exists():
             lines = idx.read_text(encoding="utf-8").splitlines()
             last = max((i for i, ln in enumerate(lines) if ln.startswith("|")), default=len(lines) - 1)
             lines.insert(last + 1, f"| [{key}]({key}.md) | {name} | {direction} | {status} | {source} | {plan} | {nxt} |")
-            write_atomic(idx, "\n".join(lines) + "\n")
+            new_idx = "\n".join(lines) + "\n"
+        write_atomic(path, text)                   # both files are prepared before either is replaced
+        if new_idx is not None:
+            write_atomic(idx, new_idx)
+        log_event(run, "watch.new", key=key, title=title, kind=kind, status=status)
     return str(path)
+
+
+def index_set(run: str, key: str, **fields: str) -> str:
+    idx = JOURNAL / "watch" / "INDEX.md"
+    with locked():
+        lines = idx.read_text(encoding="utf-8").splitlines()
+        for i, ln in enumerate(lines):
+            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if ln.startswith("|") and cells and re.match(rf"\[{re.escape(key)}\]", cells[0]):
+                for f, v in fields.items():
+                    if v:
+                        cells[INDEX_FIELDS[f]] = clean(f, v)
+                lines[i] = "| " + " | ".join(cells) + " |"
+                write_atomic(idx, "\n".join(lines) + "\n")
+                log_event(run, "index.set", key=key, **{k: v for k, v in fields.items() if v})
+                return str(idx)
+    raise SystemExit(f"no INDEX row for {key}")
+
+
+def index_stamp(run: str, text: str) -> str:
+    """Replace the INDEX's 「最近一次更新：…」 line (the watch update's run stamp)."""
+    idx = JOURNAL / "watch" / "INDEX.md"
+    with locked():
+        body = idx.read_text(encoding="utf-8")
+        line = f"最近一次更新：{clean('text', text)}（run_id：{run}）"
+        body = re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
+            else body.rstrip("\n") + "\n\n" + line + "\n"
+        write_atomic(idx, body)
+        log_event(run, "index.stamp", text=text)
+    return str(idx)
+
+
+# --- shadow ------------------------------------------------------------------------------------------------------
+
+def shadow_add(run: str, fields: dict[str, str]) -> str:
+    path = JOURNAL / "shadow.csv"
+    with locked():
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        rows = list(csv.reader(io.StringIO(text)))
+        header = rows[0] if rows else ["date", "judged_at", "ticker"]
+        for extra in SHADOW_EXTRA:
+            if extra not in header:
+                header.append(extra)
+        unknown = [k for k in fields if k not in header]
+        if unknown:
+            raise SystemExit(f"unknown shadow column(s): {unknown}; columns: {header}")
+        fields = {**fields, "run_id": run}
+        fields.setdefault("date", now().date().isoformat())
+        fields.setdefault("judged_at", now().strftime("%Y-%m-%d %H:%M %Z"))
+        for need in ("ticker", "depth", "verdict"):
+            if not fields.get(need):
+                raise SystemExit(f"--{need} is required")
+        body = [r + [""] * (len(header) - len(r)) for r in rows[1:]]
+        body.append([fields.get(c, "") for c in header])
+        out = io.StringIO()
+        w = csv.writer(out, lineterminator="\n")
+        w.writerow(header)
+        w.writerows(body)
+        write_atomic(path, out.getvalue())
+        log_event(run, "shadow.add", key=fields["ticker"], theme_key=fields.get("theme_key", ""),
+                  verdict=fields["verdict"], depth=fields["depth"])
+    return fields["ticker"]
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--run", required=True, help="run id from analyst_recall")
     sub = ap.add_subparsers(dest="what", required=True)
     f = sub.add_parser("falsifier").add_subparsers(dest="op", required=True)
     fa = f.add_parser("add")
-    for a in ("written", "kind", "claim", "condition", "due"):
+    for a in ("written", "kind", "claim"):
         fa.add_argument(f"--{a}", required=True)
+    for a in ("condition", "due", "direction", "threshold", "benchmark", "deadline"):
+        fa.add_argument(f"--{a}", default="")
     fu = f.add_parser("update")
     fu.add_argument("id")
     fu.add_argument("--state", required=True)
@@ -263,20 +391,46 @@ def main(argv: list[str] | None = None) -> int:
         wn.add_argument(f"--{a}", required=True)
     for a in ("window", "members"):
         wn.add_argument(f"--{a}", default="")
+    ix = sub.add_parser("index")
+    ix.add_argument("key", help="ticker / theme key, or 'stamp' with --text for the 最近一次更新 line")
+    for a in ("direction", "status", "plan", "next", "text"):
+        ix.add_argument(f"--{a}", default="")
+    sh = sub.add_parser("shadow").add_subparsers(dest="op", required=True)
+    sa = sh.add_parser("add")
+    sa.add_argument("--ticker", required=True)
+    sa.add_argument("--theme", default="", help="theme key when the row belongs to a theme")
+    for a in ("origin", "depth", "verdict", "main-reason", "scout-signal", "catalyst", "trap", "window", "benchmark",
+              "note", "date"):
+        sa.add_argument(f"--{a}", default="")
+    sa.add_argument("--field", action="append", default=[], help="column=value for any other shadow column")
     a = ap.parse_args(argv)
+    r = a.run
     if a.what == "falsifier" and a.op == "add":
-        out = falsifier_add(a.written, a.kind, a.claim, a.condition, a.due)
+        out = falsifier_add(r, a.written, a.kind, a.claim, a.condition, a.due, a.direction, a.threshold, a.benchmark,
+                            a.deadline)
     elif a.what == "falsifier":
-        out = falsifier_update(a.id, a.state, a.result)
+        out = falsifier_update(r, a.id, a.state, a.result)
     elif a.what == "hypothesis" and a.op == "add":
-        out = hypothesis_add(a.key, a.type, a.text, a.weakens, a.window, a.benchmark, a.evidence)
+        out = hypothesis_add(r, a.key, a.type, a.text, a.weakens, a.window, a.benchmark, a.evidence)
     elif a.what == "hypothesis":
-        out = hypothesis_close(a.id, a.outcome, a.note)
+        out = hypothesis_close(r, a.id, a.outcome, a.note)
     elif a.what == "timeline":
-        out = timeline(a.key, a.text, a.date)
+        out = timeline(r, a.key, a.text, a.date)
+    elif a.what == "watch":
+        out = watch_new(r, a.key, a.title, a.kind, a.direction, a.status, a.source, a.plan, a.window,
+                        getattr(a, "next"), a.members)
+    elif a.what == "index":
+        out = index_stamp(r, a.text) if a.key == "stamp" else index_set(
+            r, a.key, direction=a.direction, status=a.status, plan=a.plan, next=getattr(a, "next"))
     else:
-        out = watch_new(a.key, a.title, a.kind, a.direction, a.status, a.source, a.plan, a.window, getattr(a, "next"),
-                        a.members)
+        fields = {"ticker": a.ticker, "theme_key": a.theme, "origin": a.origin, "depth": a.depth, "verdict": a.verdict,
+                  "main_reason": a.main_reason, "scout_signal_at_discovery": a.scout_signal, "catalyst": a.catalyst,
+                  "trap": a.trap, "window": a.window, "benchmark": a.benchmark, "note": a.note, "date": a.date}
+        fields = {k: v for k, v in fields.items() if v}
+        for kv in a.field:
+            k, _, v = kv.partition("=")
+            fields[k.strip()] = v.strip()
+        out = shadow_add(r, fields)
     print(out)
     return 0
 

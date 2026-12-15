@@ -6,10 +6,13 @@ from pathlib import Path
 from unittest import mock
 
 from scout.jobs import analyst_check as ac
+from scout.jobs import analyst_recall as ar
+from scout.jobs import analyst_record as rec
 
 DAY = "2026-12-09"
-PACK = "recall_2026-12-09_103000_all.md"
-MEMO = f"记忆：journal/data/{PACK}；CHWY 第一次记录，NDAQ 12-08 已分析，状态没变"
+RUN = "20261209-103000-abcd"
+PACK = "recall_2026-12-09_103000-abcd_all.md"
+MEMO = f"记忆：journal/data/{PACK}；run_id：{RUN}；CHWY 第一次记录，NDAQ 12-08 已分析，状态没变"
 REVIEW = """**记忆复核**
 | 编号 | 本次状态 | 新证据 | 对原判断的影响 |
 |---|---|---|---|
@@ -58,7 +61,7 @@ F_NOTE = f"""# ULTA
 ## 10:31（纽约）F 个股
 
 数据时间：纽约 10:31 / 新加坡 23:31
-记忆：journal/data/{PACK}；第 3 个收盘在 644 下方，相对 XRT −4.0%（阈值 −10%）
+记忆：journal/data/{PACK}；run_id：{RUN}；第 3 个收盘在 644 下方，相对 XRT −4.0%（阈值 −10%）
 
 **记忆复核**
 | 编号 | 本次状态 | 新证据 | 对原判断的影响 |
@@ -73,8 +76,13 @@ F_NOTE = f"""# ULTA
 来源：EDGAR
 """
 
-SHADOW = "date,judged_at,ticker,origin,scout_signal_at_discovery,rule,signal_date,zone,stop,target,depth,verdict\n" \
-         "2026-12-09,,CHWY,EDGAR,无,,,,,,深评,保留\n2026-12-09,,NDAQ,Scout,有,,,,,,初筛,线索\n"
+SHADOW = "date,judged_at,ticker,origin,depth,verdict\n2026-12-08,,CHWY,EDGAR,初筛,线索\n"
+FULL_B = """## 10:00（纽约）B 盘中
+数据时间：纽约 10:00 / 新加坡 23:00
+**自上次以来的变化**：无
+**规则与订单状态**：ULTA 止损 529.95，距离 16%；无挂单。
+**下一个关注点**：收盘。
+"""
 WATCH = "# {k}（X）\n\n## 现状\n- x\n\n## 开着的假设\n**假设 H-{k}-1**：x\n\n## 事件时间线（只追加）\n- {d} 复核\n\n## 已关闭\n（无）\n"
 
 
@@ -85,21 +93,40 @@ class Base(unittest.TestCase):
         (self.j / "data").mkdir()
         (self.j / "watch").mkdir()
         (self.j / "shadow.csv").write_text(SHADOW, encoding="utf-8")
-        (self.j / "falsifiers.md").write_text("", encoding="utf-8")
-        self.pack("CHWY, NDAQ, ULTA, market", "H-NDAQ-1, F007")
-        self.p = mock.patch.object(ac, "JOURNAL", self.j)
-        self.p.start()
+        (self.j / "falsifiers.md").write_text("| 编号 | 写于 | 解释 | 条件 | 期限 | 状态 | 结果 |\n|---|---|---|---|---|---|---|\n"
+                                              "| F007 | 12-08 | 解释：x | y | 12-12 | 开着 | |\n", encoding="utf-8")
+        self.ps = [mock.patch.object(ac, "JOURNAL", self.j), mock.patch.object(rec, "JOURNAL", self.j)]
+        for p in self.ps:
+            p.start()
+        self.pack({"CHWY": "", "NDAQ": "H-NDAQ-1 F007", "ULTA": "", "market": "F007"})
+        rec.shadow_add(RUN, {"ticker": "CHWY", "depth": "深评", "verdict": "保留", "date": DAY})
+        rec.shadow_add(RUN, {"ticker": "NDAQ", "depth": "初筛", "verdict": "线索", "date": DAY})
 
     def tearDown(self):
-        self.p.stop()
+        for p in self.ps:
+            p.stop()
         self.tmp.cleanup()
 
-    def pack(self, keys: str, ids: str, name: str = PACK, header: bool = True) -> None:
-        head = f"keys: {keys}\nopen_ids: {ids}\n" if header else ""
-        (self.j / "data" / name).write_text(f"# 回忆包\n{head}", encoding="utf-8")
+    def pack(self, by_key: dict, name: str = PACK, run: str = RUN, log: bool = True) -> Path:
+        ids = list(dict.fromkeys(i for v in by_key.values() for i in v.split()))
+        body = "## 正文\n" + " ".join(by_key) + "\n"
+        head = (f"# 回忆包\nrun_id: {run}\nmode: live\nkeys: {', '.join(by_key)}\nopen_ids: {', '.join(ids) or '无'}\n"
+                f"open_ids_by_key: {'; '.join(f'{k}={v or chr(26080)}' for k, v in by_key.items())}\n"
+                f"generated_at: 2026-12-09T10:30:00\ncutoff: {DAY}\nsha256: {ac.pack_header('x').get('', '')}")
+        text = head.rsplit("\nsha256:", 1)[0] + "\nsha256: PLACEHOLDER\n---\n" + body
+        text = text.replace("PLACEHOLDER", ar.body_hash(text))
+        path = self.j / "data" / name
+        path.write_text(text, encoding="utf-8")
+        if log:
+            with rec.locked():
+                rec.log_event(run, "recall", keys=list(by_key), path=f"journal/data/{name}", cutoff=DAY, mode="live",
+                              sha256=ar.body_hash(text), open_ids=", ".join(ids) or "无")
+        return path
 
-    def watch(self, key: str, day: str = DAY) -> None:
-        (self.j / "watch" / f"{key}.md").write_text(WATCH.format(k=key, d=day), encoding="utf-8")
+    def watch(self, key: str, day: str = DAY, run: str | None = RUN) -> None:
+        (self.j / "watch" / f"{key}.md").write_text(WATCH.format(k=key, d="2026-12-01"), encoding="utf-8")
+        if run:
+            rec.timeline(run, key, "复核 → 对 H-%s-1：无关" % key, day)
 
     def run_check(self, fmt: str, note: str, name: str, start: str | None = None) -> list:
         p = self.j / name
@@ -122,12 +149,13 @@ class AnalystCheckTests(Base):
         note = E_NOTE.replace("  - 商业模式：订阅。盈利质量：SBC。价格隐含：12.5%。\n", "")
         self.assertTrue(any("§3a" in f for f in self.failed(self.run_check("E", note, "2026-12-09-intraday.md"))))
 
-    def test_missing_industry_angle_and_shadow_row_fail(self):
+    def test_missing_industry_angle_and_shadow_rows_of_another_run_fail(self):
         note = E_NOTE.replace("  - 产业：Petco。\n", "")
-        (self.j / "shadow.csv").write_text(SHADOW.splitlines()[0] + "\n" + SHADOW.splitlines()[2] + "\n", encoding="utf-8")
+        rows = (self.j / "shadow.csv").read_text(encoding="utf-8").replace(RUN, "20261209-090000-0000")
+        (self.j / "shadow.csv").write_text(rows, encoding="utf-8")
         failed = self.failed(self.run_check("E", note, "2026-12-09-intraday.md"))
         self.assertIn("CHWY：市场 / 新闻 / 产业 / 判断", failed)
-        self.assertIn("CHWY：shadow.csv 有今天的记录", failed)
+        self.assertIn("CHWY：shadow.csv 有本次的记录", failed)
 
     def test_only_last_run_section_is_checked(self):
         note = E_NOTE + "\n## 11:00（纽约）问题：别的\n\n数据时间：纽约 11:00 / 新加坡 00:00\n"
@@ -138,19 +166,36 @@ class AnalystCheckTests(Base):
         self.assertTrue(any(f.startswith("先查：排第一的") for f in self.failed(
             self.run_check("E", note, "2026-12-09-intraday.md"))))
 
-    def test_theme_row_must_start_with_its_key(self):
+    def test_theme_row_key_and_member_shadow_rows(self):
         bad = E_NOTE.replace("| CHWY 25.92 |", "| 政府 IT 服务：SAIC、BAH |")
         self.assertIn("候选表：标的以代码或 theme- 开头", self.failed(self.run_check("E", bad, "2026-12-09-intraday.md")))
         self.assertEqual(ac.ticker_of("theme-govit（政府 IT 服务：SAIC、BAH）"), "theme-govit")
         self.assertEqual(ac.ticker_of("政府 IT 服务"), "")
+        theme = E_NOTE.replace("| CHWY 25.92 |", "| theme-govit（SAIC、BAH） |").replace("- CHWY\n", "- theme-govit\n") \
+            .replace("先查 CHWY", "先查 theme-govit")
+        self.pack({"theme-govit": "", "NDAQ": "H-NDAQ-1 F007"})
+        self.assertIn("theme-govit：shadow.csv 有本次的记录", self.failed(self.run_check("E", theme, "2026-12-09-intraday.md")))
+        for t in ("SAIC", "BAH"):                         # one row per member, same theme key: no extra theme row
+            rec.shadow_add(RUN, {"ticker": t, "theme_key": "theme-govit", "depth": "初筛", "verdict": "保留"})
+        self.assertNotIn("theme-govit：shadow.csv 有本次的记录",
+                         self.failed(self.run_check("E", theme, "2026-12-09-intraday.md")))
+
+    def test_negated_label_is_not_support(self):
+        self.assertEqual(ac.verdict_label("现有证据不支持原判断｜保留"), "保留")
+        self.assertEqual(ac.verdict_label("份额提升未定价｜值得深评"), "值得深评")
+        note = E_NOTE.replace("偏正面：已定价｜保留", "现有证据不支持原判断｜保留")
+        self.assertNotIn("档案：值得深评 / 支持的标的已建档", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
+
+    def g(self, verdict: str, size: str, cash: str = "❔待确认") -> str:
+        return ("## 10:00（纽约）G 计划核对\n数据时间：纽约 10:00 / 新加坡 23:00\n" + MEMO + "\n" +
+                f"**判定**：{verdict}\n**检查表**\n"
+                "- 信号 ✅\n- 大盘过滤 ✅\n- 卫星仓 ✅\n- 单只上限 ✅\n- 风险档位 ✅\n- 冷却期 ✅\n- 财报 ✅\n"
+                f"- 你的券商持仓 ✅\n- 美元可用现金 {cash}\n**仓位与止损**：{size}\n"
+                "**机会本身**：保留 — 理由；额外依据：无；窗口内事件：无\n来源：Scout\n")
 
     def test_g_order_cross_mark_and_lines(self):
-        g = ("## 10:00（纽约）G 计划核对\n数据时间：纽约 10:00 / 新加坡 23:00\n" + MEMO + "\n" + REVIEW +
-             "**判定**：计划未覆盖\n**检查表**\n"
-             "- 信号 ✅\n- 大盘过滤 ✅\n- 卫星仓 ✅\n- 单只上限 ✅\n- 风险档位 ✅\n- 冷却期 ✅\n- 财报 ✅\n"
-             "- 你的券商持仓 ✅\n- 美元可用现金 ❔待确认\n**仓位与止损**：本次买入无对应规则仓位\n"
-             "**机会本身**：保留 — 理由；额外依据：无；窗口内事件：无\n来源：Scout\n")
         self.watch("CHWY")
+        g = self.g("计划未覆盖", "本次买入无对应规则仓位")
         self.assertEqual(self.failed(self.run_check("G", g, "2026-12-09-CHWY.md")), [])
         bad = g.replace("- 冷却期 ✅\n", "").replace("- 财报 ✅\n", "- 财报 ✅\n- 冷却期 ✅\n").replace("- 大盘过滤 ✅", "- 大盘过滤 ❌")
         failed = self.failed(self.run_check("G", bad, "2026-12-09-CHWY.md"))
@@ -159,29 +204,37 @@ class AnalystCheckTests(Base):
         crammed = g.split("**检查表**")[0] + ("**检查表**\n信号 大盘过滤 卫星仓 单只上限 风险档位 冷却期 财报 你的券商持仓 美元可用现金\n"
                                            "**仓位与止损**：待查\n**机会本身**：额外依据：无；窗口内事件：无\n来源：x\n")
         self.assertIn("检查表：九行齐全（每项单独一行）", self.failed(self.run_check("G", crammed, "2026-12-09-CHWY.md")))
-        ok_verdict = g.replace("计划未覆盖", "符合计划").replace("本次买入无对应规则仓位", "待查")
-        failed = self.failed(self.run_check("G", ok_verdict, "2026-12-09-CHWY.md"))
-        self.assertIn("符合计划时没有待确认项", failed)
-        self.assertIn("符合计划的仓位写了股数和止损", failed)
 
-    def test_c_needs_todays_numbered_falsifier_cited(self):
+    def test_g_plan_fit_with_cash_pending_and_a_real_stop_price(self):
+        self.watch("CHWY")
+        ok = self.g("符合计划", "计划仓位上限 5 股（单只上限决定），止损 $23.10；实际可下单股数：待确认（需美元可用现金 ≥ $130）")
+        self.assertEqual(self.failed(self.run_check("G", ok, "2026-12-09-CHWY.md")), [])
+        no_stop = self.g("符合计划", "计划仓位上限 5 股。")
+        self.assertIn("符合计划的止损写了价格", self.failed(self.run_check("G", no_stop, "2026-12-09-CHWY.md")))
+        pending = ok.replace("- 冷却期 ✅", "- 冷却期 ❔待确认")
+        self.assertIn("符合计划时计划参数没有待确认项", self.failed(self.run_check("G", pending, "2026-12-09-CHWY.md")))
+
+    def test_c_needs_this_runs_falsifiers_all_cited(self):
         c = ("数据时间：纽约 16:30 / 新加坡 05:30\n" + MEMO + "\n" + REVIEW
              + "\n".join(f"**{s}**：x" for s in ac.SECTIONS["C"]) + "\n来源：Scout\n")
-        self.assertIn("falsifiers.md 有今天写的命题（带编号）", self.failed(self.run_check("C", c, "2026-12-09.md")))
-        (self.j / "falsifiers.md").write_text("| F008 | 12-09 | 解释：x | 条件 | 12-10 | 开着 | |\n"
-                                              "| F009 | 12-09 盘中 | 解释：y | 条件 | 12-09 | 开着 | |\n", encoding="utf-8")
-        self.assertIn("笔记引用了今天新写的证伪编号", self.failed(self.run_check("C", c, "2026-12-09.md")))
-        ok = c.replace("**明天验证什么**：x", "**明天验证什么**：F008 …")
+        self.assertIn("本次写了证伪命题（analyst_record falsifier add）", self.failed(self.run_check("C", c, "2026-12-09.md")))
+        a = rec.falsifier_add(RUN, "12-09", "解释", "x", "条件", "12-10")
+        b = rec.falsifier_add(RUN, "12-09", "预期", "y", direction="跑输", threshold="5 个百分点", benchmark="SPY",
+                              deadline="2026-12-31")
+        rec.falsifier_add("20261209-090000-0000", "12-09 盘中", "解释", "z", "条件", "12-09")   # another run
+        half = c.replace("**明天验证什么**：x", f"**明天验证什么**：{a} …")
+        self.assertIn("「明天验证什么」引用了本次写的每个证伪编号", self.failed(self.run_check("C", half, "2026-12-09.md")))
+        ok = c.replace("**明天验证什么**：x", f"**明天验证什么**：{a}、{b} …")
         self.assertEqual(self.failed(self.run_check("C", ok, "2026-12-09.md")), [])
-        (self.j / "falsifiers.md").write_text("| F009 | 12-09 盘中 | 解释：y | 条件 | 12-09 | 开着 | |\n", encoding="utf-8")
-        self.assertIn("falsifiers.md 有今天写的命题（带编号）",
-                      self.failed(self.run_check("C", ok.replace("F008", "F009"), "2026-12-09.md")))
 
-    def test_b_no_change_line_needs_an_earlier_full_section(self):
-        line = "数据时间：纽约 11:00 / 新加坡 00:00\n规则状态与上次（纽约 10:00）相同"
-        self.assertTrue(self.failed(self.run_check("B", "## 11:00（纽约）盘中\n" + line, "2026-12-09-intraday.md")))
-        note = "## 10:00（纽约）盘中\n完整快照\n\n## 11:00（纽约）盘中\n" + line
-        self.assertEqual(self.failed(self.run_check("B", note, "2026-12-09-intraday.md")), [])
+    def test_b_no_change_needs_an_earlier_full_b_snapshot(self):
+        line = "## 11:00（纽约）B 盘中\n数据时间：纽约 11:00 / 新加坡 00:00\n规则状态与上次（纽约 10:00）相同"
+        self.assertTrue(self.failed(self.run_check("B", line, "2026-12-09-intraday.md")))
+        empty_d = "## 10:00（纽约）D 其他问题\n\n" + line
+        self.assertTrue(self.failed(self.run_check("B", empty_d, "2026-12-09-intraday.md")))
+        self.assertEqual(self.failed(self.run_check("B", FULL_B + "\n" + line, "2026-12-09-intraday.md")), [])
+        pending = FULL_B.replace("无挂单。", "挂单状态待确认。")
+        self.assertTrue(self.failed(self.run_check("B", pending + "\n" + line, "2026-12-09-intraday.md")))
 
 
 class MemoryCheckTests(Base):
@@ -196,16 +249,32 @@ class MemoryCheckTests(Base):
         missing = E_NOTE.replace("| F007 | 未到期 | 本次没有新证据：查了 EDGAR 12-08 起无新文件 | 保留至 12-12 |\n", "")
         self.assertIn("记忆复核：开着的编号逐条复核", self.failed(self.run_check("E", missing, "2026-12-09-intraday.md")))
         bad_state = E_NOTE.replace("| F007 | 未到期 |", "| F007 | 还行 |")
-        self.assertIn("记忆复核：状态合法", self.failed(self.run_check("E", bad_state, "2026-12-09-intraday.md")))
+        self.assertIn("记忆复核：状态合法（按证伪项类型）", self.failed(self.run_check("E", bad_state, "2026-12-09-intraday.md")))
+        upheld = E_NOTE.replace("| F007 | 未到期 |", "| F007 | 成立 |")          # F007 is an explanation
+        self.assertIn("记忆复核：状态合法（按证伪项类型）", self.failed(self.run_check("E", upheld, "2026-12-09-intraday.md")))
         empty = E_NOTE.replace("本次没有新证据：查了 EDGAR 12-08 起无新文件", "—")
         self.assertIn("记忆复核：每条有新证据和影响", self.failed(self.run_check("E", empty, "2026-12-09-intraday.md")))
 
-    def test_pack_without_open_ids_line_fails(self):
-        self.pack("CHWY, NDAQ", "", header=False)
-        self.assertIn("记忆：回忆包格式（keys / open_ids）", self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")))
+    def test_altered_pack_fails(self):
+        path = self.j / "data" / PACK
+        path.write_text(path.read_text(encoding="utf-8") + "改过\n", encoding="utf-8")
+        self.assertIn("记忆：回忆包未被改动且有记录", self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")))
+        self.pack({"CHWY": "", "NDAQ": "H-NDAQ-1 F007", "ULTA": "", "market": "F007"})
+        text = path.read_text(encoding="utf-8").replace("open_ids: H-NDAQ-1, F007", "open_ids: 无") \
+            .replace("NDAQ=H-NDAQ-1 F007", "NDAQ=无")
+        path.write_text(text, encoding="utf-8")
+        no_table = E_NOTE.replace(REVIEW, "")
+        self.assertIn("记忆：回忆包未被改动且有记录", self.failed(self.run_check("E", no_table, "2026-12-09-intraday.md")))
+
+    def test_pack_not_logged_or_without_run_id_in_note_fails(self):
+        self.pack({"CHWY": "", "NDAQ": ""}, name="recall_2026-12-09_110000-ffff_x.md", run="20261209-110000-ffff", log=False)
+        note = E_NOTE.replace(PACK, "recall_2026-12-09_110000-ffff_x.md").replace(RUN, "20261209-110000-ffff")
+        self.assertIn("记忆：回忆包未被改动且有记录", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
+        self.assertIn("记忆：笔记写了本次 run_id",
+                      self.failed(self.run_check("E", E_NOTE.replace(f"run_id：{RUN}；", ""), "2026-12-09-intraday.md")))
 
     def test_recall_must_cover_the_notes_stocks(self):
-        self.pack("CHWY", "H-NDAQ-1, F007")
+        self.pack({"CHWY": "H-NDAQ-1 F007"})
         self.assertIn("记忆：回忆包覆盖本笔记的对象", self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")))
         self.assertEqual(ac.note_keys("F", Path("2026-12-09-ULTA.md"), ""), ["ULTA"])
         self.assertEqual(ac.note_keys("F", Path("2026-12-09-BRK-B.md"), ""), ["BRK-B"])
@@ -214,24 +283,34 @@ class MemoryCheckTests(Base):
         self.assertEqual(ac.note_keys("C", Path("2026-12-09.md"), ""), ["market"])
 
     def test_stale_or_missing_pack_fails(self):
-        note = E_NOTE.replace(PACK, "recall_2026-11-01_090000_all.md")
+        note = E_NOTE.replace(PACK, "recall_2026-11-01_090000-0000_all.md")
         failed = self.failed(self.run_check("E", note, "2026-12-09-intraday.md"))
         self.assertIn("记忆：回忆包存在", failed)
         self.assertIn("记忆：回忆包是这次生成的", failed)
 
-    def test_watch_file_must_get_todays_timeline_line(self):
-        self.pack("ULTA", "H-ULTA-1")
-        self.watch("ULTA", day="2026-12-08")
-        self.assertIn("档案：本次对象的观察档案已追加时间线", self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")))
+    def test_watch_timeline_must_come_from_this_run(self):
+        self.watch("ULTA", run="20261209-090000-0000")         # updated earlier today by another run
+        self.assertIn("档案：本次对象的观察档案由本次追加了时间线", self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")))
+        rec.timeline(RUN, "ULTA", "第二次 → 对 H-ULTA-1：无关", DAY)
+        self.assertEqual(self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")), [])
+
+    def test_batch_pack_reviews_only_the_notes_own_ids(self):
+        self.pack({"ULTA": "H-ULTA-1", "DE": "H-DE-1"})
         self.watch("ULTA")
         self.assertEqual(self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")), [])
+
+    def test_a_pack_cannot_serve_two_sections(self):
+        self.watch("ULTA")
+        first = self.j / "2026-12-09-ULTA.md"
+        first.write_text(F_NOTE, encoding="utf-8")
+        second = F_NOTE + F_NOTE.split("# ULTA\n", 1)[1].replace("10:31", "14:00")
+        self.assertIn("记忆：回忆包只属于这一次分析", self.failed(self.run_check("F", second, "2026-12-09-ULTA.md")))
 
     def test_new_deep_lead_needs_a_watch_file(self):
         note = E_NOTE.replace("偏正面：已定价｜保留", "份额提升未定价｜值得深评")
         self.assertIn("档案：值得深评 / 支持的标的已建档", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
 
     def test_same_day_follow_up_cannot_borrow_the_first_section(self):
-        self.pack("ULTA", "H-ULTA-1")
         self.watch("ULTA")
         note = F_NOTE + "\n## 11:00（纽约）追问\n仅此一句。\n"
         self.assertTrue(self.failed(self.run_check("F", note, "2026-12-09-ULTA.md")))
@@ -240,16 +319,31 @@ class MemoryCheckTests(Base):
                       self.failed(self.run_check("F", no_heading, "2026-12-09-ULTA.md")))
 
     def test_horizon_needs_a_date_not_just_the_word(self):
-        self.pack("ULTA", "H-ULTA-1")
         self.watch("ULTA")
         note = F_NOTE.replace("保留；观察至 2027-01-05。", "保留；观察期待定。")
         self.assertIn("观察期限写了日期或时长", self.failed(self.run_check("F", note, "2026-12-09-ULTA.md")))
 
 
+class WatchUpdateTests(Base):
+    def test_every_holding_and_due_file_needs_this_runs_line(self):
+        idx = self.j / "watch" / "INDEX.md"
+        idx.write_text("| 文件 | 名称 | 方向 | 状态 | 发现来源 | 计划状态 | 下次检查 |\n|---|---|---|---|---|---|---|\n"
+                       "| [ULTA](ULTA.md) | ULTA | 看多 | 持仓 | x | y | 2026-12-20 |\n"
+                       "| [COO](COO.md) | COO | 看多 | 活跃 | x | y | 2026-12-09 |\n"
+                       "| [DOCU](DOCU.md) | DOCU | 看多 | 休眠 | x | y | 2027-01-09 |\n", encoding="utf-8")
+        run = "20261209-200000-1111"
+        self.pack({"ULTA": "", "COO": ""}, name="recall_2026-12-09_200000-1111_w.md", run=run)
+        rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
+        self.assertIn("持仓：每个都有本次时间线", self.failed(ac.run("W", idx, None, DAY)))
+        for k in ("ULTA", "COO"):
+            self.watch(k, run=run)
+        self.assertEqual(self.failed(ac.run("W", idx, None, DAY)), [])
+
+
 class AnalystGateTests(Base):
     def setUp(self):
         super().setUp()
-        self.pack("ULTA", "H-ULTA-1")
+        self.pack({"ULTA": "H-ULTA-1"})
         self.watch("ULTA")
         self.note = self.j / "2026-12-09-ULTA.md"
         self.note.write_text(F_NOTE, encoding="utf-8")
@@ -295,6 +389,26 @@ class AnalystGateTests(Base):
 
     def test_text_after_gate_line_is_blocked(self):
         self.assertIsNotNone(ac.gate(self.t + self.line + "\n另附新的判断。"))
+
+    def test_gate_line_must_stand_alone_and_answer_needs_data_time(self):
+        self.assertIsNotNone(ac.gate(self.t + self.line + "；另外 DE 也看了"))
+        self.assertIn("格式不对", ac.gate(self.t + self.line + "\nskill 核对：F 坏了"))
+        self.assertIn("数据时间", ac.gate(self.line))
+
+    def test_every_stock_of_the_run_needs_its_own_line(self):
+        self.pack({"ULTA": "H-ULTA-1", "DE": "H-DE-1"})
+        self.assertIn("DE", ac.gate(self.t + self.line))
+
+    def test_empty_reason_or_memory_failure_is_not_excused(self):
+        self.note.write_text(F_NOTE.replace("**最大反方证据**：客流放缓。\n", ""), encoding="utf-8")
+        items = ac.run("F", self.note, None, None)
+        line = f"skill 核对：F {self.note} {sum(i.ok for i in items)}/{len(items)} 通过"
+        self.assertIsNotNone(ac.gate(self.t + line + "\n未做（段落「最大反方证据」：）"))
+        self.pack({"DE": "H-DE-1"})
+        self.note.write_text(F_NOTE, encoding="utf-8")
+        items = ac.run("F", self.note, None, None)
+        line = f"skill 核对：F {self.note} {sum(i.ok for i in items)}/{len(items)} 通过"
+        self.assertIsNotNone(ac.gate(self.t + line + "\n未做（记忆：回忆包覆盖本笔记的对象：来不及）"))
 
     def test_failures_must_be_named_one_by_one(self):
         self.note.write_text(F_NOTE.replace("**最大反方证据**：客流放缓。\n", ""), encoding="utf-8")
