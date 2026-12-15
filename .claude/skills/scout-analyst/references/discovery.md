@@ -63,7 +63,9 @@ weighted share counts differ materially; reconcile dollars or state the approxim
 **One theme per event and hypothesis.** Stocks moved by the same event and tested by the same hypothesis (a peer's
 guidance lifting a group; a sector ETF and its sub-industry ETF) are one research theme, not several candidates:
 one table row for the theme, its stocks listed inside with each one's role, its own signal and its own dates
-(e.g. 政府 IT 服务：SAIC 经营证据 ｜ BAH 规则信号与入场窗口 ｜ CACI 公告前一天先动，检验时间线 ｜ LDOS 同业对照).
+(e.g. `theme-govit（政府 IT 服务：SAIC 经营证据 ｜ BAH 规则信号与入场窗口 ｜ CACI 公告前一天先动，检验时间线 ｜ LDOS 同业对照）`).
+The row's cell starts with the theme key, and the theme has a watch file listing its members (`- 成员：…`), so
+recall brings the members' open hypotheses and a member's own recall brings the theme's.
 Split a stock out only when it has evidence of its own. Every stock named in a theme gets the step-0 event check
 of `references/opportunity.md` (a quick EDGAR look for 425 / DEFM14A / SC TO / 8-K 1.01 in the last 90 days): a
 pending deal target trades on its deal terms, not on the theme (2026-12-07: ZS, a CrowdStrike stock-deal target

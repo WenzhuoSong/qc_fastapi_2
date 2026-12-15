@@ -55,10 +55,15 @@ class Item:
     detail: str = ""
 
 
+RUN_HEAD = re.compile(r"^## \d{1,2}:\d{2}", re.M)    # one answer = one `## HH:MM（纽约）…` section
+
+
 def section(text: str, start: str | None) -> str:
-    """The last `## ` section (or the one whose heading starts with `start`); the whole text if none."""
-    heads = [m.start() for m in re.finditer(r"^## ", text, re.M)]
+    """The last run section `## HH:MM…` (or the one whose heading starts with `start`); the whole text if none."""
+    heads = [m.start() for m in RUN_HEAD.finditer(text)]
     if not heads:
+        if start:
+            raise SystemExit(f"no section starting with {start!r}")
         return text
     if start:
         hit = [h for h in heads if text[h + 3:].startswith(start)]
@@ -97,8 +102,9 @@ def table_rows(text: str) -> tuple[list[str], list[list[str]]]:
 
 
 def ticker_of(cell: str) -> str:
-    m = re.match(r"[*\s]*([A-Z][A-Z0-9.\-/]{0,15})", cell)
-    return m.group(1) if m else cell.split()[0] if cell else ""
+    """The row's key: a ticker or a `theme-<name>` at the start of the cell; "" when the cell starts otherwise."""
+    m = re.match(r"[*\s]*(theme-[a-z0-9\-]+|[A-Z][A-Z0-9.\-/]{0,15})(?=[\s*（(：:|]|$)", cell)
+    return m.group(1) if m else ""
 
 
 def shadow_rows(day: str) -> list[dict]:
@@ -143,7 +149,10 @@ def check_e(text: str, day: str) -> list[Item]:
     out.append(Item("候选表：固定列", no_rows or not missing_cols, f"缺列：{'、'.join(missing_cols)}"))
     if no_rows:
         return out
-    tickers = [ticker_of(r[0]) for r in rows if r]
+    bad = [r[0] for r in rows if r and not ticker_of(r[0])]
+    out.append(Item("候选表：标的以代码或 theme- 开头", not bad,
+                    f"改成「代码 …」或「theme-<主题>（…）」：{'、'.join(bad)}"))
+    tickers = [ticker_of(r[0]) for r in rows if r and ticker_of(r[0])]
     out.append(Item("候选表：至少一行", bool(tickers), "表里没有候选"))
     idx = {c: head.index(c) for c in E_TABLE_COLUMNS if c in head}
     for r, t in zip(rows, tickers):
@@ -193,8 +202,10 @@ def check_e(text: str, day: str) -> list[Item]:
 def check_f(text: str, day: str) -> list[Item]:
     miss = [a for a in DEEP if a not in text]
     out = [Item("§3a：商业模式、盈利质量、价格隐含预期", not miss, f"缺：{'、'.join(miss)}")]
-    out.append(Item("观察期限写了日期或时长", bool(re.search(r"(至|到)\s*\d{4}-\d{2}|\d+\s*个交易日|观察期", text)),
-                    "判断与观察期限要有日期或交易日数"))
+    horizon = block(text, "判断与观察期限", SECTIONS["F"])
+    out.append(Item("观察期限写了日期或时长",
+                    bool(re.search(r"(至|到)\s*\d{4}-\d{2}-\d{2}|\d+\s*个交易日|下次财报[^\n]*\d{4}-\d{2}", horizon)),
+                    "「判断与观察期限」里要有截止日期（至 YYYY-MM-DD）或交易日数"))
     out.append(Item("什么会改变判断：有阈值或日期", bool(re.search(r"什么会改变判断[^\n]*\d", text)) or
                     bool(re.search(r"\d", block(text, "什么会改变判断", SECTIONS["F"]))),
                     "要写指标、方向或阈值、观察日"))
@@ -207,14 +218,27 @@ def check_g(text: str, day: str) -> list[Item]:
     v = next((x for x in ("不符合计划", "数据不足，暂无法判定", "计划未覆盖", "符合计划") if x in verdict), None)
     out.append(Item("判定是四种之一", v is not None, "符合计划 / 不符合计划 / 计划未覆盖 / 数据不足，暂无法判定"))
     checks = block(text, "检查表", SECTIONS["G"])
+    lines = checks.splitlines()
+    own = {x: next((i for i, ln in enumerate(lines) if x in ln and sum(y in ln for y in G_LINES) == 1), -1)
+           for x in G_LINES}
     pos = [checks.find(x) for x in G_LINES]
-    miss = [x for x, p in zip(G_LINES, pos) if p < 0]
-    out.append(Item("检查表：九行齐全", not miss, f"缺：{'、'.join(miss)}"))
+    miss = [x for x in G_LINES if own[x] < 0]
+    out.append(Item("检查表：九行齐全（每项单独一行）", not miss, f"缺或没有单独成行：{'、'.join(miss)}"))
+    unmarked = [x for x in G_LINES if own[x] >= 0 and not re.search(r"[✅❌⚠️❔]", lines[own[x]])]
+    out.append(Item("检查表：每行有标记（✅ / ❌ / ⚠️ / ❔）", not unmarked, f"没有标记：{'、'.join(unmarked)}"))
     found = [p for p in pos if p >= 0]
     out.append(Item("检查表：顺序", found == sorted(found), "顺序：信号 / 买入区 → 大盘过滤 → … → 美元可用现金"))
     if v and v != "不符合计划":
         out.append(Item("只有「不符合计划」才有 ❌", "❌" not in checks, "判定不是不符合计划，检查表却有 ❌"))
+    if v == "不符合计划":
+        out.append(Item("不符合计划至少有一个 ❌", "❌" in checks, "判定不符合计划，检查表却没有 ❌"))
+    if v == "符合计划":
+        out.append(Item("符合计划时没有待确认项", not re.search(r"❔|待确认", checks),
+                        "有待确认项时判定应为「数据不足，暂无法判定」"))
     size = block(text, "仓位与止损", SECTIONS["G"])
+    if v == "符合计划":
+        out.append(Item("符合计划的仓位写了股数和止损", bool(re.search(r"\d+\s*股", size)) and "止损" in size
+                        and bool(re.search(r"\d", size)), "要写股数、金额和止损价"))
     if v == "计划未覆盖":
         out.append(Item("计划未覆盖的仓位写法", "本次买入无对应规则仓位" in size, "要写「本次买入无对应规则仓位」"))
     elif v == "不符合计划":
@@ -231,9 +255,12 @@ def check_c(text: str, day: str) -> list[Item]:
     path = JOURNAL / "falsifiers.md"
     rows = path.read_text(encoding="utf-8") if path.exists() else ""
     mmdd = day[5:]
-    return [Item("falsifiers.md 有今天写的命题（带编号）",
-                 re.search(rf"^\|\s*F\d{{3,}}\s*\|\s*{mmdd}\b", rows, re.M) is not None,
-                 f"journal/falsifiers.md 没有写于 {mmdd}、带编号 F### 的条目")]
+    new = re.findall(rf"^\|\s*(F\d{{3,}})\s*\|\s*{mmdd}\s*\|", rows, re.M)       # not "12-15 盘中" rows
+    out = [Item("falsifiers.md 有今天写的命题（带编号）", bool(new), f"journal/falsifiers.md 没有写于 {mmdd}、带编号 F### 的条目")]
+    if new:
+        out.append(Item("笔记引用了今天新写的证伪编号", any(re.search(rf"\b{i}\b", text) for i in new),
+                        f"「明天验证什么」要写明编号（今天写的：{'、'.join(new)}）"))
+    return out
 
 
 def check_b(text: str, day: str) -> list[Item]:
@@ -250,21 +277,39 @@ def note_keys(fmt: str, note: Path, text: str) -> list[str]:
     if fmt in "ACDH":
         return ["market"]
     if fmt in "FG":
-        m = re.match(r"\d{4}-\d{2}-\d{2}-([A-Za-z0-9.]+|theme-[a-z0-9\-]+)(?:-[a-z]+)?\.md$", note.name)
-        return [m.group(1).upper() if m and not m.group(1).startswith("theme-") else m.group(1)] if m else []
+        m = re.match(r"\d{4}-\d{2}-\d{2}-(theme-[a-z0-9\-]+?|[A-Z0-9][A-Z0-9.]*(?:-[A-Z])?)(?:-[a-z][a-z\-]*)?\.md$",
+                     note.name)
+        return [m.group(1)] if m else []
     if fmt == "E":
         _, rows = table_rows(block(text, "候选表", SECTIONS["E"]))
         return [ticker_of(r[0]) for r in rows if r and ticker_of(r[0])]
     return []
 
 
+REVIEW_STATES = ("成立", "获得支持", "与观察一致", "削弱", "出现反证", "被证伪", "无关", "过期", "进展", "未到期",
+                 "证据不足", "无法区分", "属实", "不属实")
+REVIEW_COLUMNS = ["编号", "本次状态", "新证据", "对原判断的影响"]
+EMPTY_CELL = {"", "-", "—", "–", "无", "/", "n/a", "N/A"}
+OPENS_FILE = ("值得深评", "支持")         # research verdicts that open a watch file
+
+
+def watch_dated(key: str, day: str) -> bool:
+    """The watch file's timeline has a line dated `day` or later."""
+    path = JOURNAL / "watch" / f"{key}.md"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    m = re.search(r"^## 事件时间线[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    dates = re.findall(r"^\s*-\s*(\d{4}-\d{2}-\d{2})", m.group(1) if m else "", re.M)
+    return bool(dates) and max(dates) >= day
+
+
 def memory(fmt: str, note: Path, text: str, day: str) -> list[Item]:
-    """「记忆：」line citing a recall pack of this note's date with the right keys; every open id in it mentioned."""
+    """「记忆：」line citing a recall pack of this note's date with the right keys; a 「记忆复核」 table with a state,
+    new evidence and an effect for every open id in the pack; the watch files of the note's stocks updated."""
     from datetime import date as _d
     m = MEMORY_LINE.search(text)
     if not m:
         return [Item("记忆：引用回忆包", False,
-                     "缺「记忆：journal/data/recall_<日期>_<键>.md；和以前比的变化」一行（先运行 scout.jobs.analyst_recall）")]
+                     "缺「记忆：journal/data/recall_….md；和以前比的变化」一行（先运行 scout.jobs.analyst_recall）")]
     packs = [(JOURNAL / "data" / Path(p.group(0)).name, p.group(1)) for p in RECALL_PATH.finditer(m.group(1))]
     out = [Item("记忆：引用回忆包", bool(packs), "「记忆：」行里没有 journal/data/recall_….md 路径")]
     if not packs:
@@ -276,18 +321,57 @@ def memory(fmt: str, note: Path, text: str, day: str) -> list[Item]:
         out.append(Item("记忆：回忆包是这次生成的", not late, f"日期不在笔记日期后 {RECALL_MAX_DAYS} 天内：{'、'.join(late)}"))
     rest = RECALL_PATH.sub("", m.group(1))
     out.append(Item("记忆：写了和以前比的变化", len(re.sub(r"[\s；;，,、。]", "", rest)) >= 8, "路径之后要写和以前比有什么变化"))
-    keys, ids = set(), []
+    keys, ids, malformed = set(), [], []
     for p, _ in packs:
         if p.exists():
             head = p.read_text(encoding="utf-8")[:4000]
             k = re.search(r"^keys:\s*(.*)$", head, re.M)
             i = re.search(r"^open_ids:\s*(.*)$", head, re.M)
-            keys |= {x.strip() for x in (k.group(1) if k else "").split(",") if x.strip()}
-            ids += [x.strip() for x in (i.group(1) if i else "").split(",") if x.strip() and x.strip() != "无"]
-    need = [k for k in note_keys(fmt, note, text) if k not in keys]
+            if not (k and i):
+                malformed.append(str(p))
+                continue
+            keys |= {x.strip() for x in k.group(1).split(",") if x.strip()}
+            ids += [x.strip() for x in i.group(1).split(",") if x.strip() and x.strip() != "无"]
+    out.append(Item("记忆：回忆包格式（keys / open_ids）", not malformed, f"缺 keys 或 open_ids 行：{'、'.join(malformed)}"))
+    need_keys = note_keys(fmt, note, text)
+    need = [k for k in need_keys if k not in keys]
     out.append(Item("记忆：回忆包覆盖本笔记的对象", not need, f"回忆包没有：{'、'.join(need)}"))
-    dropped = [i for i in dict.fromkeys(ids) if not re.search(rf"(?<![A-Za-z0-9\-]){re.escape(i)}(?![0-9])", text)]
-    out.append(Item("记忆：开着的假设 / 证伪项逐条写了", not dropped, f"笔记里没有提到：{'、'.join(dropped)}"))
+
+    ids = list(dict.fromkeys(ids))
+    if ids:
+        head, rows = table_rows(block(text, "记忆复核", SECTIONS[fmt] + ["记忆复核", "来源"]))
+        cols = [c for c in REVIEW_COLUMNS if c not in head]
+        out.append(Item("记忆复核：表格列（编号 / 本次状态 / 新证据 / 对原判断的影响）", not cols,
+                        f"缺「记忆复核」表或列：{'、'.join(cols)}"))
+        if not cols:
+            ix = {c: head.index(c) for c in REVIEW_COLUMNS}
+            got = {}
+            for r in rows:
+                r = r + [""] * (len(head) - len(r))
+                got.setdefault(r[ix["编号"]].strip("* "), r)
+            absent = [i for i in ids if i not in got]
+            out.append(Item("记忆复核：开着的编号逐条复核", not absent, f"表里没有：{'、'.join(absent)}"))
+            bad = [i for i in ids if i in got and got[i][ix["本次状态"]].strip("* ") not in REVIEW_STATES]
+            out.append(Item("记忆复核：状态合法", not bad,
+                            f"{'、'.join(bad)} 的状态要是 {' / '.join(REVIEW_STATES)} 之一"))
+            empty = [i for i in ids if i in got and (got[i][ix["新证据"]].strip() in EMPTY_CELL
+                                                    or got[i][ix["对原判断的影响"]].strip() in EMPTY_CELL)]
+            out.append(Item("记忆复核：每条有新证据和影响", not empty,
+                            f"新证据或影响为空：{'、'.join(empty)}（没有新证据就写「本次没有新证据：查了 …」）"))
+
+    if fmt in "EFG":
+        stale = [k for k in need_keys if (JOURNAL / "watch" / f"{k}.md").exists() and not watch_dated(k, day)]
+        out.append(Item("档案：本次对象的观察档案已追加时间线", not stale,
+                        f"没有 {day} 的时间线：{'、'.join(stale)}（analyst_record timeline）"))
+    if fmt == "E":
+        head, rows = table_rows(block(text, "候选表", SECTIONS["E"]))
+        if "研究判断" in head:
+            j = head.index("研究判断")
+            new = [ticker_of(r[0]) for r in rows if r and ticker_of(r[0]) and j < len(r)
+                   and any(v in r[j] for v in OPENS_FILE)
+                   and not (JOURNAL / "watch" / f"{ticker_of(r[0])}.md").exists()]
+            out.append(Item("档案：值得深评 / 支持的标的已建档", not new,
+                            f"没有观察档案：{'、'.join(new)}（analyst_record watch new）"))
     return out
 
 
@@ -298,11 +382,17 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
     text = note.read_text(encoding="utf-8")
     m = re.search(r"(\d{4}-\d{2}-\d{2})", note.name)
     day = day or (m.group(1) if m else "")
-    if note.name.endswith("-intraday.md") or start:
-        text = section(text, start)
-    if fmt == "B" and re.search(r"规则状态与上次（纽约 \d{1,2}:\d{2}）相同", text):
-        return common(text) + [Item("B 无变化的一行格式", True)]
+    full = text
+    text = section(text, start)
+    same = re.search(r"规则状态与上次（纽约 (\d{1,2}:\d{2})）相同", text) if fmt == "B" else None
+    if same:
+        prev = [h for h in re.findall(r"^## (\d{1,2}:\d{2})", full, re.M)][:-1]
+        return common(text) + [Item("B 无变化：引用的上一节存在且是完整的一节", same.group(1) in prev,
+                                    f"今天的笔记里没有更早的「## {same.group(1)}」一节；无变化的写法只能接在完整快照之后")]
     items = common(text) + sections(text, fmt)
+    if fmt in "FG":
+        items.append(Item("本次分析有自己的标题（## HH:MM（纽约）…）", bool(RUN_HEAD.search(full)),
+                          "每次回答以「## HH:MM（纽约）<格式>」开一节；同一天的追问另开一节，只检查最后一节"))
     items += EXTRA.get(fmt, lambda t, d: [])(text, day)
     if fmt != "B":
         items += memory(fmt, note, text, day)
@@ -310,12 +400,15 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
     return items
 
 
-GATE = re.compile(r"skill 核对：\s*([A-H])\s+(\S+\.md)(?:\s+--section\s+[\"“]?([^\"”\s]+)[\"”]?)?")
-MAX_BLOCKS = 3      # consecutive blocks per session before the hook lets the answer through (no endless loop)
+GATE = re.compile(r"skill 核对：\s*([A-H])\s+(\S+\.md)(?:\s+--section\s+[\"“]?([^\"”\s]+)[\"”]?)?"
+                  r"(?:\s+(\d+)\s*/\s*(\d+)\s*通过)?")
+MAX_BLOCKS = 3      # consecutive blocks per session; then the answer goes out with a visible warning
+NOT_EXCUSABLE = ("数据时间行", "来源", "记忆：引用回忆包", "记忆：回忆包存在", "记忆：回忆包格式", "本次分析有自己的标题")
+TAIL_LINE = re.compile(r"^\s*(skill 核对：|未做（|[-*]\s*未做（)")
 
 
 def turn_text(transcript: Path) -> str:
-    """The assistant's text since the last real user message (tool results do not count as user messages)."""
+    """Fallback when the hook input has no `last_assistant_message`: the assistant text since the last user message."""
     texts: list[str] = []
     for line in transcript.read_text(encoding="utf-8").splitlines():
         try:
@@ -333,34 +426,66 @@ def turn_text(transcript: Path) -> str:
     return "\n".join(texts)
 
 
+def excused(item: Item, answer: str) -> bool:
+    """A failed step is excused only when the answer names it: 「未做（<step name>：reason）」."""
+    if item.name.startswith(NOT_EXCUSABLE):
+        return False
+    return re.search(rf"未做（{re.escape(item.name)}\s*[：:][^）\n]*\S", answer) is not None
+
+
 def gate(answer: str) -> str | None:
-    """None when the answer may go out; otherwise the reason to send back. Only answers with a data-time line
-    (every A-H format has one) are gated; they must end with `skill 核对：<格式> <笔记> …` and pass the check, or name
-    each failed step as 未做（原因）."""
-    if "数据时间：" not in answer:
+    """None when the answer may go out; otherwise the reason to send back.
+
+    Gated: any answer with a data-time line or a `skill 核对` line. Every `skill 核对：<格式> <笔记> [--section] N/N 通过`
+    line is checked (one per note, e.g. one per holding); the answer ends with these lines (and 未做 lines), its N/N
+    equals the real result, and each failed step is either fixed or named in 「未做（<step>：reason）」. Data time,
+    sources and the recall pack can never be excused."""
+    gates = list(GATE.finditer(answer))
+    if "数据时间：" not in answer and not gates:
         return None
-    m = GATE.search(answer)
-    if not m:
+    if not gates:
         return ("这是 scout-analyst 格式的回答（有数据时间行），按 SKILL.md Step 5：先把笔记写进 journal/，运行 "
                 "`.venv/bin/python -m scout.jobs.analyst_check <格式> <笔记> [--section HH:MM]`，"
-                "回答最后一行写 `skill 核对：<格式> <笔记路径> [--section HH:MM] N/N 通过`。")
-    fmt, note, start = m.group(1), Path(m.group(2)), m.group(3)
-    if not note.exists():
-        return f"skill 核对行里的笔记 {note} 不存在；先写笔记再检查。"
-    items = run(fmt, note, start, None)
-    failed = [i for i in items if not i.ok]
-    if len(failed) <= answer.count("未做（"):
+                "回答最后写 `skill 核对：<格式> <笔记路径> [--section HH:MM] N/N 通过`（每份笔记一行）。")
+    problems = []
+    tail = answer[gates[0].start():].strip().splitlines()
+    extra = [ln for ln in tail if ln.strip() and not TAIL_LINE.match(ln)]
+    if extra:
+        problems.append(f"skill 核对行必须在回答最后（之后只能有其他核对行和「未做（…）」行），之后还有：{extra[0][:60]}")
+    for g in gates:
+        fmt, note, start, n, total = g.group(1), Path(g.group(2)), g.group(3), g.group(4), g.group(5)
+        if not note.exists():
+            problems.append(f"{note}：笔记不存在；先写笔记再检查。")
+            continue
+        try:
+            items = run(fmt, note, start, None)
+        except SystemExit as exc:
+            problems.append(f"{note}：{exc}")
+            continue
+        failed = [i for i in items if not i.ok]
+        real = (len(items) - len(failed), len(items))
+        if n is None or (int(n), int(total)) != real:
+            problems.append(f"{note}：核对行要写实际结果 {real[0]}/{real[1]} 通过（写的是 {n or '?'}/{total or '?'}）")
+        open_ = [i for i in failed if not excused(i, answer)]
+        if open_:
+            problems.append(f"analyst_check {fmt} {note} 未通过（{real[0]}/{real[1]}）：\n"
+                            + "\n".join(f"❌ {i.name}" + (f"：{i.detail}" if i.detail else "") for i in open_))
+    if not problems:
         return None
-    lines = "\n".join(f"❌ {i.name}" + (f"：{i.detail}" if i.detail else "") for i in failed)
-    return (f"analyst_check {fmt} {note} 未通过（{len(items) - len(failed)}/{len(items)}）：\n{lines}\n"
-            "补齐笔记后重跑，或在回答里对每个 ❌ 写「未做（原因）」。")
+    return ("\n".join(problems) + "\n补齐笔记后重跑；做不到的步骤在回答里逐项写「未做（<步骤名>：原因）」"
+            "（数据时间、来源、回忆包不能免）。")
 
 
 def hook_main(stdin: str) -> int:
-    """Claude Code Stop hook: exit 2 with the reason on stderr blocks the answer and sends the reason back."""
+    """Claude Code Stop hook. Reads `last_assistant_message` (the transcript may not hold the final message yet).
+    Exit 2 with the reason on stderr sends the answer back; after MAX_BLOCKS in a row the answer goes out with a
+    `systemMessage` telling the user the check did not pass."""
     try:
         data = json.loads(stdin or "{}")
-        reason = gate(turn_text(Path(data["transcript_path"])))
+        answer = data.get("last_assistant_message")
+        if answer is None and data.get("transcript_path"):
+            answer = turn_text(Path(data["transcript_path"]))
+        reason = gate(answer or "")
         counter = Path(tempfile.gettempdir()) / f"analyst_gate_{data.get('session_id', 'x')}"
         if reason is None:
             counter.unlink(missing_ok=True)
@@ -368,12 +493,14 @@ def hook_main(stdin: str) -> int:
         n = int(counter.read_text()) + 1 if counter.exists() else 1
         if n > MAX_BLOCKS:
             counter.unlink(missing_ok=True)
+            print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查连续 {MAX_BLOCKS} 次未通过，这条回答没有通过核对，"
+                                               f"不要当作完整分析：\n{reason[:800]}"}, ensure_ascii=False))
             return 0
         counter.write_text(str(n))
         print(reason, file=sys.stderr)
         return 2
     except Exception as exc:  # never lock the session because the gate itself broke
-        print(f"analyst gate skipped: {exc}", file=sys.stderr)
+        print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查钩子出错，这条回答未经核对：{exc}"}, ensure_ascii=False))
         return 0
 
 

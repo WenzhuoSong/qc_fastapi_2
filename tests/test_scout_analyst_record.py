@@ -1,0 +1,83 @@
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scout.jobs import analyst_record as rec
+from scout.jobs import analyst_recall as ar
+
+FALSIFIERS = """# 证伪条件记录
+
+| 编号 | 写于 | 解释 | 证伪条件 | 检查期限 | 状态 | 结果（日期、证据） |
+|---|---|---|---|---|---|---|
+| F001 | 11-30 | GOOG 的涨幅来自 MS 名单 | 找不到原始报告 | 12-05 | 过期 | 12-05：到期 |
+| F002 | 12-06 | 解释：油价下跌是风险溢价下降 | HYG 跌 2σ | 12-15 | 开着 | |
+"""
+
+
+class AnalystRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.j = Path(self.tmp.name)
+        (self.j / "watch").mkdir()
+        (self.j / "falsifiers.md").write_text(FALSIFIERS, encoding="utf-8")
+        (self.j / "watch" / "INDEX.md").write_text("| 文件 | 名称 | 方向 | 状态 | 发现来源 | 计划状态 | 下次检查 |\n|---|---|---|---|---|---|---|\n",
+                                                   encoding="utf-8")
+        self.ps = [mock.patch.object(rec, "JOURNAL", self.j), mock.patch.object(ar, "JOURNAL", self.j)]
+        for p in self.ps:
+            p.start()
+
+    def tearDown(self):
+        for p in self.ps:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_falsifier_ids_are_allocated_in_order_and_parse_back(self):
+        self.assertEqual(rec.falsifier_add("12-16", "预期", "S 不会持续跑赢", "到 2027-01-05 跑赢 IGV 5 个百分点", "2027-01-05"), "F003")
+        self.assertEqual(rec.falsifier_add("12-16", "解释", "x", "y", "12-17"), "F004")
+        fs = ar.falsifiers()
+        self.assertEqual([f["id"] for f in fs], ["F001", "F002", "F003", "F004"])
+        self.assertTrue(fs[2]["claim"].startswith("预期："))
+
+    def test_concurrent_adds_never_share_an_id(self):
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(rec.falsifier_add("12-16", "解释", "x", "y", "12-17")))
+                   for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(set(out)), 8)
+        self.assertEqual(len(ar.falsifiers()), 10)
+
+    def test_expectation_needs_a_threshold_and_states_follow_the_kind(self):
+        with self.assertRaises(SystemExit):
+            rec.falsifier_add("12-16", "预期", "会涨", "看情况", "下周")
+        with self.assertRaises(SystemExit):
+            rec.falsifier_update("F002", "成立", "12-16：没有反证")       # an explanation is never 成立
+        rec.falsifier_update("F002", "与观察一致", "12-15：HYG −0.1σ")
+        f = [x for x in ar.falsifiers() if x["id"] == "F002"][0]
+        self.assertEqual((f["state"], f["result"]), ("与观察一致", "12-15：HYG −0.1σ"))
+
+    def test_watch_file_hypotheses_and_timeline(self):
+        rec.watch_new("CHWY", "Chewy", "个股", "看多", "活跃", "EDGAR 8-K 2.02", "计划未覆盖", "2026-12-20", "", "")
+        self.assertIn("[CHWY](CHWY.md)", (self.j / "watch" / "INDEX.md").read_text(encoding="utf-8"))
+        h1 = rec.hypothesis_add("CHWY", "经营", "份额提升", "Q4 净销售 < 35.2 亿", "", "", "")
+        h2 = rec.hypothesis_add("CHWY", "价格", "未定价", "20 日跑输 XLY 10%", "20 个交易日", "XLY", "")
+        self.assertEqual((h1, h2), ("H-CHWY-1", "H-CHWY-2"))
+        with self.assertRaises(SystemExit):
+            rec.hypothesis_add("CHWY", "价格", "x", "y", "", "", "")        # price hypothesis needs window + benchmark
+        rec.hypothesis_close("H-CHWY-1", "削弱", "Q4 净销售 34.9 亿")
+        text = (self.j / "watch" / "CHWY.md").read_text(encoding="utf-8")
+        hyps = {h: op for h, _, op in ar.hypotheses(text)}
+        self.assertEqual(hyps, {"H-CHWY-2": True, "H-CHWY-1": False})
+        rec.timeline("CHWY", "收盘 25.9 → 对 H-CHWY-2：无关", "2026-12-16")
+        rec.timeline("CHWY", "收盘 25.9 → 对 H-CHWY-2：无关", "2026-12-16")      # duplicate ignored
+        text = (self.j / "watch" / "CHWY.md").read_text(encoding="utf-8")
+        self.assertEqual(text.count("收盘 25.9"), 1)
+        self.assertEqual(rec.hypothesis_add("CHWY", "定价", "x", "y", "", "", ""), "H-CHWY-3")   # ids never reused
+
+
+if __name__ == "__main__":
+    unittest.main()

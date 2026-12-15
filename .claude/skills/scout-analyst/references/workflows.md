@@ -55,7 +55,8 @@ and [Gürkaynak, Sack and Swanson on policy decisions and paths](https://www.frb
 
 Sections, in order: **执行**（signals executed on time / late / outstanding, rule breaks, judged by adherence not
 P&L）→ **本周市场**（the story from the daily notes, data vs forecasts）→ **板块** → **证伪记录**（预期 lines: hit
-rate with n; 解释 lines listed by outcome）→ **影子记录**（matched comparisons below, with coverage）→ **配置**（drift
+rate with n, counting only lines typed 预期 with a threshold and deadline written in advance; 解释 lines listed by
+outcome, never counted as hits; untyped lines before 2026-12-16 listed, not counted）→ **影子记录**（matched comparisons below, with coverage）→ **配置**（drift
 from 75 / 25, distance to the filter bar, volatility regime）→ **下周日历**.
 
 For rule signals, use the same eligible cohort, including no-fills, identified by ticker, original rule and
@@ -79,6 +80,12 @@ benchmark from the first executable observation, and later Scout signal status. 
 catalyst and show both theme and ticker counts. Report pending, unscorable and closed counts separately. Below
 20 closed observations per group show distributions and examples. Any apparent edge remains exploratory until
 checked prospectively with enough independent events, regardless of the number of tickers.
+
+**Memory upkeep (H owns it; the 07:40 watch update only appends timeline lines).** Close hypotheses past their
+window with `analyst_record hypothesis close` (outcome per type: 经营 / 定价 / 价格 judged separately), score the
+shadow rows that matured, and on the first Saturday of a month (or when a timeline reaches back more than ~60
+sessions) condense the older timeline into each watch file's 长期摘要 — what was believed, what happened, which
+ids closed and how, dated; the timeline lines stay.
 
 ## New strategy idea
 
