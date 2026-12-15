@@ -13,11 +13,19 @@
     .venv/bin/python -m scout.jobs.analyst_record --run <run_id> shadow add --ticker SAIC --theme theme-govit \\
         --origin "peer report" --depth 深评 --verdict 保留 --main-reason "…" [--field rule=… ...]
 
-`--run` is the run id printed by `analyst_recall` (one per analysis); every write records it. Every write takes
+`--run` is the run id printed by `analyst_recall` (one per answer). A run is **registered** by its recall, is
+**live** only if that recall was not a replay, and is **closed** when the Stop hook lets its answer out; only a
+registered, live, open run may write, and the run is validated before any file is touched. Every write takes
 `journal/.analyst_record.lock`, reads the files fresh, replaces them atomically, and appends one event to
 `journal/record_log.jsonl` (time, run id, operation, id, key, fields). The log is append-only: it is what
 `analyst_check` uses to see what this run actually wrote, and what `analyst_recall --cutoff` uses to rebuild a
-falsifier's state as it stood on a date. Ids are the highest existing + 1 and never reused.
+falsifier's state as it stood on a date (the first logged update of an older row stores its text before the
+change as a baseline). Ids are the highest existing + 1 and never reused.
+
+The watch update freezes its to-do list first: `due --review YYYY-MM-DD` (read-only) prints the files due — every
+持仓 file, and 活跃 / 观察 / 休眠 files whose 下次检查 date is on or before the review date (Singapore) or says 每个交易日;
+after the recall, `index plan --session <NY trading day> --review <SG date>` logs that list (refused if the recall
+missed one); `analyst_check W` checks against the frozen list, and `index stamp` is written only after it passes.
 
 States are checked by kind (user's decision 2026-12-16): an explanation is never 成立 — 获得支持 / 与观察一致 /
 出现反证 / 无法区分 / 证据不足; a 预期 line is written with direction, threshold, benchmark and an ISO deadline in
@@ -39,6 +47,9 @@ import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+NY = ZoneInfo("America/New_York")
 
 JOURNAL = Path("journal")
 KINDS = ("事实", "解释", "预期")
@@ -77,10 +88,43 @@ def now() -> datetime:
     return datetime.now().astimezone()
 
 
-def log_event(run: str | None, op: str, **fields) -> None:
-    """Append one event (caller holds the lock)."""
+def ny_now() -> datetime:
+    return now().astimezone(NY)
+
+
+def ny_date(ts: str) -> str:
+    """New York date of a logged timestamp (cutoffs are New York session dates)."""
+    try:
+        return datetime.fromisoformat(ts).astimezone(NY).date().isoformat()
+    except ValueError:
+        return ts[:10]
+
+
+def run_state(run: str | None) -> str:
+    """'' when the run may write; otherwise why not (call with the lock held or before writing)."""
     if not run:
-        raise SystemExit("--run <run_id> is required (the id analyst_recall printed for this analysis)")
+        return "--run <run_id> is required (the id analyst_recall printed for this answer)"
+    evs = events(run)
+    recall = [e for e in evs if e.get("op") == "recall"]
+    if not recall:
+        return f"run {run} is not registered: start the answer with analyst_recall"
+    if recall[-1].get("mode") == "replay":
+        return f"run {run} is a replay (--cutoff): replays are read-only"
+    if any(e.get("op") == "run.close" for e in evs):
+        return f"run {run} is closed (its answer already went out): run analyst_recall again"
+    return ""
+
+
+def require_run(run: str | None) -> None:
+    why = run_state(run)
+    if why:
+        raise SystemExit(why)
+
+
+def log_event(run: str | None, op: str, **fields) -> None:
+    """Append one event (caller holds the lock and has validated the run where it writes)."""
+    if not run:
+        raise SystemExit("--run <run_id> is required (the id analyst_recall printed for this answer)")
     with open(JOURNAL / "record_log.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": now().isoformat(timespec="seconds"), "run_id": run, "op": op, **fields},
                            ensure_ascii=False) + "\n")
@@ -118,22 +162,30 @@ def falsifier_add(run: str, written: str, kind: str, claim: str, condition: str 
                   direction: str = "", threshold: str = "", benchmark: str = "", deadline: str = "") -> str:
     if kind not in KINDS:
         raise SystemExit(f"--kind must be one of {KINDS}")
+    require_run(run)
     claim, written = clean("claim", claim), clean("written", written)
+    today = ny_now().date()
     if kind == "预期":
         for n, v in (("direction", direction), ("threshold", threshold), ("benchmark", benchmark), ("deadline", deadline)):
             clean(n, v)
         if not re.search(r"\d", threshold):
             raise SystemExit("--threshold needs a number (e.g. 超过 5 个百分点)")
         try:
-            date.fromisoformat(deadline)
+            dl = date.fromisoformat(deadline)
         except ValueError:
             raise SystemExit("--deadline must be YYYY-MM-DD") from None
+        if dl <= today:
+            raise SystemExit(f"--deadline {deadline} is not after today ({today}, New York): not a prediction")
         condition = f"方向：{direction}；阈值：{threshold}；基准：{benchmark}；期限：{deadline}"
+        wm = re.match(r"(\d{2})-(\d{2})", written)
+        if not wm or wm.group(0) != today.strftime("%m-%d"):
+            condition += f"；补录于 {today}（不计命中率）"
         due = deadline
     else:
         condition, due = clean("condition", condition), clean("due", due)
     path = JOURNAL / "falsifiers.md"
     with locked():
+        require_run(run)
         text = path.read_text(encoding="utf-8")
         ids = [int(x) for x in re.findall(r"^\|\s*F(\d{3,})\s*\|", text, re.M)]
         fid = f"F{(max(ids) if ids else 0) + 1:03d}"
@@ -142,14 +194,17 @@ def falsifier_add(run: str, written: str, kind: str, claim: str, condition: str 
         last = max((i for i, ln in enumerate(lines) if ln.startswith("|")), default=len(lines) - 1)
         lines.insert(last + 1, row)
         write_atomic(path, "\n".join(lines) + "\n")
-        log_event(run, "falsifier.add", id=fid, kind=kind, written=written, claim=claim, condition=condition, due=due)
+        log_event(run, "falsifier.add", id=fid, kind=kind, written=written, claim=claim, condition=condition, due=due,
+                  recorded=today.isoformat())
     return fid
 
 
 def falsifier_update(run: str, fid: str, state: str, result: str) -> str:
     path = JOURNAL / "falsifiers.md"
     result = clean("result", result)
+    require_run(run)
     with locked():
+        require_run(run)
         lines = path.read_text(encoding="utf-8").splitlines()
         for i, ln in enumerate(lines):
             cells = [c.strip() for c in ln.strip().strip("|").split("|")]
@@ -159,6 +214,9 @@ def falsifier_update(run: str, fid: str, state: str, result: str) -> str:
                 allowed = STATES[kind] if kind else LEGACY_STATES
                 if state not in allowed:
                     raise SystemExit(f"{fid} is {kind or 'an unlabelled line'}: state must be one of {sorted(allowed)}")
+                if not any(e.get("id") == fid and e.get("op") in ("falsifier.add", "falsifier.update", "falsifier.baseline")
+                           for e in events()):
+                    log_event(run, "falsifier.baseline", id=fid, state=cells[5], result=cells[6])
                 cells[5] = state
                 cells[6] = "；".join(x for x in (cells[6], result) if x)
                 lines[i] = "| " + " | ".join(cells[:7]) + " |"
@@ -201,7 +259,9 @@ def hypothesis_add(run: str, key: str, htype: str, text: str, weakens: str, wind
     if htype == "价格" and not (window.strip() and benchmark.strip()):
         raise SystemExit("a 价格 hypothesis needs --window and --benchmark")
     path = watch_path(key)
+    require_run(run)
     with locked():
+        require_run(run)
         if not path.exists():
             raise SystemExit(f"{path} does not exist: create it with `watch new {key}` first")
         full = path.read_text(encoding="utf-8")
@@ -229,7 +289,9 @@ def hypothesis_close(run: str, hid: str, outcome: str, note: str) -> str:
     if not m:
         raise SystemExit("hypothesis id looks like H-<KEY>-n")
     path = watch_path(m.group(1))
+    require_run(run)
     with locked():
+        require_run(run)
         head, secs = split_sections(path.read_text(encoding="utf-8"))
         i, j = section_index(secs, "开着的假设"), section_index(secs, "已关闭")
         body = secs[i][1]
@@ -252,7 +314,9 @@ def hypothesis_close(run: str, hid: str, outcome: str, note: str) -> str:
 def timeline(run: str, key: str, text: str, day: str | None) -> str:
     path = watch_path(key)
     line = f"- {day or now().date().isoformat()} {clean('text', text)}"
+    require_run(run)
     with locked():
+        require_run(run)
         if not path.exists():
             raise SystemExit(f"{path} does not exist: create it with `watch new {key}` first")
         head, secs = split_sections(path.read_text(encoding="utf-8"))
@@ -267,7 +331,9 @@ def timeline(run: str, key: str, text: str, day: str | None) -> str:
 def watch_new(run: str, key: str, title: str, kind: str, direction: str, status: str, source: str, plan: str,
               window: str, nxt: str, members: str) -> str:
     path = watch_path(key)
+    require_run(run)
     with locked():
+        require_run(run)
         if path.exists():
             raise SystemExit(f"{path} exists")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -295,7 +361,9 @@ def watch_new(run: str, key: str, title: str, kind: str, direction: str, status:
 
 def index_set(run: str, key: str, **fields: str) -> str:
     idx = JOURNAL / "watch" / "INDEX.md"
+    require_run(run)
     with locked():
+        require_run(run)
         lines = idx.read_text(encoding="utf-8").splitlines()
         for i, ln in enumerate(lines):
             cells = [c.strip() for c in ln.strip().strip("|").split("|")]
@@ -313,7 +381,9 @@ def index_set(run: str, key: str, **fields: str) -> str:
 def index_stamp(run: str, text: str) -> str:
     """Replace the INDEX's 「最近一次更新：…」 line (the watch update's run stamp)."""
     idx = JOURNAL / "watch" / "INDEX.md"
+    require_run(run)
     with locked():
+        require_run(run)
         body = idx.read_text(encoding="utf-8")
         line = f"最近一次更新：{clean('text', text)}（run_id：{run}）"
         body = re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
@@ -323,11 +393,48 @@ def index_stamp(run: str, text: str) -> str:
     return str(idx)
 
 
+def due_keys(review: str, text: str | None = None) -> list[str]:
+    """Watch files the update must cover on `review` (Singapore date): every 持仓 file; 活跃 / 观察 / 休眠 files whose
+    下次检查 cell has a date on or before `review`, or says 每个交易日 / 每日."""
+    idx = JOURNAL / "watch" / "INDEX.md"
+    text = idx.read_text(encoding="utf-8") if text is None else text
+    out = []
+    for ln in text.splitlines():
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        km = re.match(r"\[([^\]]+)\]", cells[0]) if ln.startswith("|") and cells else None
+        if not km or len(cells) < 7:
+            continue
+        nd = re.search(r"\d{4}-\d{2}-\d{2}", cells[6])
+        if cells[3] == "持仓" or (cells[3] in ("活跃", "观察", "休眠") and (
+                (nd and nd.group(0) <= review) or re.search(r"每个交易日|每日|每天", cells[6]))):
+            out.append(km.group(1))
+    return out
+
+
+def index_plan(run: str, session: str, review: str) -> list[str]:
+    """Freeze the watch update's to-do list for this run (before any INDEX edit)."""
+    for d in (session, review):
+        date.fromisoformat(d)
+    require_run(run)
+    with locked():
+        require_run(run)
+        keys = due_keys(review)
+        recall = [e for e in events(run) if e.get("op") == "recall"][-1]
+        missed = [k for k in keys if k not in recall.get("keys", [])]
+        if missed:
+            raise SystemExit(f"the recall of run {run} misses {missed}: rerun analyst_recall with every due key "
+                             f"({' '.join(keys)})")
+        log_event(run, "watch.plan", keys=keys, session=session, review=review)
+    return keys
+
+
 # --- shadow ------------------------------------------------------------------------------------------------------
 
 def shadow_add(run: str, fields: dict[str, str]) -> str:
     path = JOURNAL / "shadow.csv"
+    require_run(run)
     with locked():
+        require_run(run)
         text = path.read_text(encoding="utf-8") if path.exists() else ""
         rows = list(csv.reader(io.StringIO(text)))
         header = rows[0] if rows else ["date", "judged_at", "ticker"]
@@ -338,8 +445,9 @@ def shadow_add(run: str, fields: dict[str, str]) -> str:
         if unknown:
             raise SystemExit(f"unknown shadow column(s): {unknown}; columns: {header}")
         fields = {**fields, "run_id": run}
-        fields.setdefault("date", now().date().isoformat())
-        fields.setdefault("judged_at", now().strftime("%Y-%m-%d %H:%M %Z"))
+        t = ny_now()
+        fields.setdefault("date", t.date().isoformat())
+        fields.setdefault("judged_at", t.strftime("%Y-%m-%d %H:%M ") + "纽约")
         for need in ("ticker", "depth", "verdict"):
             if not fields.get(need):
                 raise SystemExit(f"--{need} is required")
@@ -351,13 +459,13 @@ def shadow_add(run: str, fields: dict[str, str]) -> str:
         w.writerows(body)
         write_atomic(path, out.getvalue())
         log_event(run, "shadow.add", key=fields["ticker"], theme_key=fields.get("theme_key", ""),
-                  verdict=fields["verdict"], depth=fields["depth"])
+                  verdict=fields["verdict"], depth=fields["depth"], date=fields["date"], judged_at=fields["judged_at"])
     return fields["ticker"]
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--run", required=True, help="run id from analyst_recall")
+    ap.add_argument("--run", default="", help="run id from analyst_recall (every write needs one)")
     sub = ap.add_subparsers(dest="what", required=True)
     f = sub.add_parser("falsifier").add_subparsers(dest="op", required=True)
     fa = f.add_parser("add")
@@ -392,9 +500,12 @@ def main(argv: list[str] | None = None) -> int:
     for a in ("window", "members"):
         wn.add_argument(f"--{a}", default="")
     ix = sub.add_parser("index")
-    ix.add_argument("key", help="ticker / theme key, or 'stamp' with --text for the 最近一次更新 line")
-    for a in ("direction", "status", "plan", "next", "text"):
+    ix.add_argument("key", help="ticker / theme key; 'stamp' with --text for the 最近一次更新 line; "
+                                "'plan' with --session --review to freeze the watch update's list")
+    for a in ("direction", "status", "plan", "next", "text", "session", "review"):
         ix.add_argument(f"--{a}", default="")
+    du = sub.add_parser("due", help="read-only: the watch files due on a review date")
+    du.add_argument("--review", required=True)
     sh = sub.add_parser("shadow").add_subparsers(dest="op", required=True)
     sa = sh.add_parser("add")
     sa.add_argument("--ticker", required=True)
@@ -419,6 +530,10 @@ def main(argv: list[str] | None = None) -> int:
     elif a.what == "watch":
         out = watch_new(r, a.key, a.title, a.kind, a.direction, a.status, a.source, a.plan, a.window,
                         getattr(a, "next"), a.members)
+    elif a.what == "due":
+        out = " ".join(due_keys(a.review))
+    elif a.what == "index" and a.key == "plan":
+        out = " ".join(index_plan(r, a.session, a.review))
     elif a.what == "index":
         out = index_stamp(r, a.text) if a.key == "stamp" else index_set(
             r, a.key, direction=a.direction, status=a.status, plan=a.plan, next=getattr(a, "next"))

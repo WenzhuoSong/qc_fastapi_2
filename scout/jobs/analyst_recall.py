@@ -20,8 +20,10 @@ mentions the key, newest quoted).
 **Replay mode** (`--cutoff` before today) shows only what was known on the cutoff date: notes and timeline lines
 dated on or before it (undated lines dropped), shadow rows by date, hypotheses frozen by then and closed only if
 closed by then, falsifiers written by then with their state rebuilt from `record_log.jsonl` events, or for older
-rows from the dated fragments of their result text (a row whose verdict came later shows as 开着); 现状, 长期摘要
-and the watch index are left out (only today's version exists). What it cannot see: a note edited after its date
+rows from the dated fragments of their result text (an undated sentence takes the date before it; text of unknown
+date is hidden; a row whose verdict came later shows as 开着); 现状, 长期摘要
+and the watch index are left out (only today's version exists). A replay run is read-only (analyst_record refuses
+it, analyst_check refuses its pack as evidence for a live note). What it cannot see: a note edited after its date
 (the journal has no history before the event log) — say so when a replay is used to judge past research.
 """
 from __future__ import annotations
@@ -100,31 +102,49 @@ def falsifiers(cutoff: str | None = None, replay: bool = False) -> list[dict]:
     return [as_of(f, cutoff) for f in rows] if replay else rows
 
 
-def as_of(f: dict, cutoff: str) -> dict:
-    """The row as it stood at the end of `cutoff`: from logged updates when there are any, else from the dated
-    fragments of the result text."""
-    f = dict(f)
-    logged = [e for e in rec.events() if e.get("op") == "falsifier.update" and e.get("id") == f["id"]]
-    if logged:
-        kept = [e for e in logged if e["ts"][:10] <= cutoff]
-        f["state"] = kept[-1]["state"] if kept else "开着"
-        f["result"] = "；".join(e["result"] for e in kept)
-        return f
+def dated_parts(text: str, year: int, month: int) -> list[tuple[str, str]]:
+    """Split a result cell into (date, fragment): fragments split at ；/; and each dated by its own leading MM-DD,
+    else the previous fragment's date; fragments before any date get '' (unknown)."""
+    out, cur = [], ""
+    for p in (x for x in re.split(r"[；;]", text) if x.strip()):
+        ds = mmdd_dates(p.strip()[:12], year, month)
+        if ds and re.match(r"\s*(?:\d{4}-)?\d{2}-\d{2}", p):
+            cur = ds[0]
+        out.append((cur, p))
+    return out
+
+
+def text_as_of(state: str, result: str, f: dict, cutoff: str) -> tuple[str, str]:
+    """A state / result text as known at the end of `cutoff`: fragments dated later or undated are dropped; a
+    verdict state stands only when the last kept fragment was dated and nothing was dropped after it."""
     year = int(f["written_date"][:4]) if f["written_date"] else first_year()
     month = int(f["written_date"][5:7]) if f["written_date"] else 1
-    parts = [p for p in re.split(r"[；;]", f["result"]) if p.strip()]
-    kept, dropped = [], False
-    for p in parts:
-        ds = mmdd_dates(p[:12], year, month)
-        if ds and ds[0] > cutoff:
-            dropped = True
-            continue
-        kept.append(p)
-    f["result"] = "；".join(kept)
-    if f["state"] not in OPEN_STATES:
-        last = next((mmdd_dates(p[:12], year, month) for p in reversed(kept) if mmdd_dates(p[:12], year, month)), [])
-        if dropped or not last:
-            f["state"] = f"开着（截至 {cutoff}）"
+    parts = dated_parts(result, year, month)
+    kept = [p for d, p in parts if d and d <= cutoff]
+    if state not in OPEN_STATES and len(kept) < len(parts):
+        state = f"开着（截至 {cutoff}）"
+    elif state not in OPEN_STATES and not kept:
+        state = f"开着（截至 {cutoff}）"
+    return state, "；".join(kept)
+
+
+def as_of(f: dict, cutoff: str) -> dict:
+    """The row as it stood at the end of `cutoff`. Rows touched by analyst_record: the logged baseline (text before
+    the first logged update, dated as below) plus logged updates up to the cutoff (New York dates). Older rows: the
+    dated fragments of the result text."""
+    f = dict(f)
+    evs = [e for e in rec.events() if e.get("id") == f["id"]
+           and e.get("op") in ("falsifier.add", "falsifier.baseline", "falsifier.update")]
+    if not evs:
+        f["state"], f["result"] = text_as_of(f["state"], f["result"], f, cutoff)
+        return f
+    base = next((e for e in evs if e["op"] == "falsifier.baseline"), None)
+    state, result = text_as_of(base["state"], base["result"], f, cutoff) if base else ("开着", "")
+    for e in evs:
+        if e["op"] == "falsifier.update" and rec.ny_date(e["ts"]) <= cutoff:
+            state = e["state"]
+            result = "；".join(x for x in (result, e["result"]) if x)
+    f["state"], f["result"] = state, result
     return f
 
 
@@ -376,6 +396,12 @@ def build(keys: list[str], alias: dict[str, list[str]], cutoff: str, stamp: date
     return "\n".join(head) + text, path, run_id
 
 
+def header(pack: str) -> dict[str, str]:
+    """The pack's `name: value` header lines (everything above `---`); the checker compares them with the log."""
+    head = pack.split("\n---\n", 1)[0]
+    return {m.group(1): m.group(2).strip() for m in re.finditer(r"^([a-z_0-9]+):\s*(.*)$", head, re.M)}
+
+
 def body_hash(pack: str) -> str | None:
     """sha256 (16 hex) of everything after the header's `---` line; None when the pack has no such line."""
     i = pack.find("\n---\n")
@@ -408,9 +434,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise SystemExit("could not create a unique recall file")
     with rec.locked():
-        head = dict(ln.split(": ", 1) for ln in text.split("\n---\n", 1)[0].splitlines()[1:] if ": " in ln)
+        head = header(text)
         rec.log_event(run_id, "recall", keys=keys, path=str(path), cutoff=cutoff, mode=head.get("mode"),
-                      sha256=body_hash(text), open_ids=head.get("open_ids", ""))
+                      sha256=body_hash(text), open_ids=head.get("open_ids", ""), header=head)
     print(f"run_id: {run_id}\n{path}")
     return 0
 

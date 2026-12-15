@@ -55,6 +55,8 @@ DEEP = ["商业模式", "盈利质量", "价格隐含"]          # opportunity.m
 G_LINES = ["信号", "大盘过滤", "卫星仓", "单只上限", "风险档位", "冷却期", "财报", "你的券商持仓", "美元可用现金"]
 G_EXECUTION = ("你的券商持仓", "美元可用现金")      # broker facts: never a reason for 数据不足 (SKILL.md G)
 VERDICTS = ("值得深评", "不成立", "证据不足", "支持", "保留", "线索")
+# the stop as its own field: the price follows 止损 / 止损价 directly (not 止损距离 12.5 %, not 止损待确认 … $500)
+STOP_PRICE = re.compile(r"止损价?\s*[：:]?\s*(?:US)?\$?\s*\d+(?:\.\d+)?(?![\d.]*\s*[%％])(?:\s*(?:美元|元))?")
 F_SHORT = ["额外依据", "什么结果会削弱"]           # opportunity.md §4 lines
 STATE_ONLY = ("状态没变", "状态未变")              # an analysed signal outside its zone: one line only
 VALUATION_PATH = ("implied_screen", "隐含增速")    # the price-implied screen as an outside path
@@ -65,6 +67,7 @@ class Item:
     name: str
     ok: bool
     detail: str = ""
+    excusable: bool = True       # memory, data time, sources and run binding: never excused by 未做
 
 
 RUN_HEAD = re.compile(r"^## \d{1,2}:\d{2}", re.M)    # one answer = one `## HH:MM（纽约）…` section
@@ -125,6 +128,18 @@ def verdict_label(cell: str) -> str:
     return found[-1] if found else ""
 
 
+def theme_members(theme: str, cell: str = "") -> list[str]:
+    """Members of a theme: tickers in the table cell's parentheses, else the watch file's 成员 line."""
+    tick = r"(?<![A-Za-z0-9])[A-Z][A-Z0-9.]{0,5}(?![A-Za-z0-9])"
+    m = re.search(r"[（(]([^）)]+)[）)]", cell)
+    if m and re.findall(tick, m.group(1)):
+        return re.findall(tick, m.group(1))
+    path = JOURNAL / "watch" / f"{theme}.md"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    m = re.search(r"^-\s*成员：(.+)$", text, re.M)
+    return re.findall(tick, m.group(1)) if m else []
+
+
 def shadow_rows(run: str | None = None, day: str | None = None) -> list[dict]:
     path = JOURNAL / "shadow.csv"
     if not path.exists():
@@ -136,7 +151,7 @@ def shadow_rows(run: str | None = None, day: str | None = None) -> list[dict]:
 
 def common(text: str) -> list[Item]:
     return [Item("数据时间行", bool(re.search(r"数据时间：(纽约 \d{1,2}:\d{2} / 新加坡 \d{1,2}:\d{2}|休市)", text)),
-                 "需要「数据时间：纽约 HH:MM / 新加坡 HH:MM（…）」或「数据时间：休市…」")]
+                 "需要「数据时间：纽约 HH:MM / 新加坡 HH:MM（…）」或「数据时间：休市…」", excusable=False)]
 
 
 def sections(text: str, fmt: str) -> list[Item]:
@@ -215,11 +230,14 @@ def check_e(text: str, day: str, run: str = "") -> list[Item]:
                     all(k in first for k in ("市场看法", "额外依据", "什么结果会削弱")),
                     "三行：市场看法 / 额外依据 / 什么结果会削弱它"))
     names = {r["ticker"] for r in shadow}
-    themes = {r.get("theme_key") for r in shadow if r.get("theme_key")}
-    for t in tickers:
+    for r_, t in zip(rows, tickers):
         if t.startswith("theme-"):
-            ok = t in themes
-            why = f"本次 run 没有 theme_key={t} 的 shadow 行（每个成员一行：analyst_record shadow add --theme {t}）"
+            want = theme_members(t, r_[0])
+            got = {r["ticker"] for r in shadow if r.get("theme_key") == t}
+            lost = sorted(set(want) - got)
+            ok = bool(got) and not lost
+            why = (f"本次 run 缺 theme_key={t} 的成员 shadow 行：{'、'.join(lost) or '全部'}"
+                   f"（每个成员一行：analyst_record shadow add --ticker X --theme {t}）")
         else:
             ok = any(t in n.split("/") for n in names)
             why = f"本次 run 没有 {t} 的 shadow 行（analyst_record shadow add --ticker {t}）"
@@ -270,9 +288,10 @@ def check_g(text: str, day: str) -> list[Item]:
     if v == "符合计划":
         body = re.sub(r"^\s*(?:#+\s*|\*\*)?仓位与止损(?:\*\*)?\s*[：:]?", "", size, count=1)
         shares = bool(re.search(r"\d+\s*股", body))
-        stop = bool(re.search(r"止损[^\n]*?(?:\$\s*\d+(?:\.\d+)?|\d+\.\d+|\d+(?:\.\d+)?\s*(?:美元|元))", body))
+        stop = bool(STOP_PRICE.search(body))
         out.append(Item("符合计划的仓位写了股数", shares, "要写计划仓位上限 N 股"))
-        out.append(Item("符合计划的止损写了价格", stop, "要写「止损 … $价格」（不是标题里的「止损」二字）"))
+        out.append(Item("符合计划的止损写了价格", stop,
+                        "单独写「系统止损价：$80.00」（价格紧跟「止损（价）」；距离、百分比、现金金额都不算）"))
     if v == "计划未覆盖":
         out.append(Item("计划未覆盖的仓位写法", "本次买入无对应规则仓位" in size, "要写「本次买入无对应规则仓位」"))
     elif v == "不符合计划":
@@ -403,9 +422,11 @@ def memory(fmt: str, note: Path, text: str, day: str) -> tuple[list[Item], str]:
         from scout.jobs.analyst_recall import body_hash
         if body_hash(body) != h["sha256"]:
             bad.append(f"{p.name}：正文和 sha256 不符（回忆包被改过）")
-        elif not e or e.get("sha256") != h["sha256"] or Path(e.get("path", "")).name != p.name \
-                or ids_of(e.get("open_ids", "")) != ids_of(h["open_ids"]):
-            bad.append(f"{p.name}：和 record_log 里 run {h['run_id']} 的记录不符")
+        elif not e or Path(e.get("path", "")).name != p.name or e.get("header") != h:
+            bad.append(f"{p.name}：头部（keys / open_ids / open_ids_by_key / mode / cutoff …）和 record_log 里 "
+                       f"run {h['run_id']} 的登记不符")
+        if h.get("mode") != "live":
+            bad.append(f"{p.name}：是回放包（--cutoff），不能作为实时分析的回忆")
         runs.append(h["run_id"])
         keys |= {x.strip() for x in h["keys"].split(",") if x.strip()}
         for part in h["open_ids_by_key"].split(";"):
@@ -465,39 +486,43 @@ def memory(fmt: str, note: Path, text: str, day: str) -> tuple[list[Item], str]:
                    and not (JOURNAL / "watch" / f"{ticker_of(r[0])}.md").exists()]
             out.append(Item("档案：值得深评 / 支持的标的已建档", not new,
                             f"没有观察档案：{'、'.join(new)}（analyst_record watch new）"))
+    for it in out:
+        it.excusable = False
     return out, run
 
 
 def check_w(note: Path, day: str) -> list[Item]:
-    """The watch update: INDEX stamped by a run, every 持仓 row and every due row got a timeline line from it."""
-    text = note.read_text(encoding="utf-8")
-    m = re.search(r"^最近一次更新：.*run_id\s*[：:]\s*(\d{8}-\d{6}-[0-9a-f]{4})", text, re.M)
-    out = [Item("INDEX：最近一次更新带 run_id", bool(m), "用 analyst_record --run <run_id> index stamp --text … 写")]
-    if not m:
+    """The watch update: the latest run that froze a list (`analyst_record index plan`) recalled every listed file and
+    wrote a timeline line on each; the list is the one frozen before the run edited the INDEX."""
+    plans = [e for e in rec.events() if e.get("op") == "watch.plan"]
+    out = [Item("本次运行冻结了待检查名单（analyst_record index plan）", bool(plans),
+                "先 analyst_record due --review <新加坡日期>，analyst_recall 这些文件，再 index plan", excusable=False)]
+    if not plans:
         return out
-    run = m.group(1)
+    plan = plans[-1]
+    run, keys = plan["run_id"], plan.get("keys", [])
+    out.append(Item(f"名单是这次（新加坡 {day}）冻结的", plan.get("review") == day,
+                    f"最近一次 index plan 的检查日是 {plan.get('review')}，不是 {day}", excusable=False))
     recall = [e for e in rec.events(run) if e.get("op") == "recall"]
-    out.append(Item("本次 run 先运行了 analyst_recall", bool(recall), f"record_log 没有 run {run} 的 recall"))
+    out.append(Item("回忆包覆盖名单上的每个文件", bool(recall) and set(keys) <= set(recall[-1].get("keys", [])),
+                    f"run {run} 的回忆包缺：{'、'.join(sorted(set(keys) - set(recall[-1].get('keys', []) if recall else [])))}",
+                    excusable=False))
     wrote = {e.get("key") for e in rec.events(run) if e.get("op") in ("timeline", "watch.new")}
-    held, due = [], []
-    for ln in text.splitlines():
-        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
-        km = re.match(r"\[([^\]]+)\]", cells[0]) if ln.startswith("|") and cells else None
-        if not km or len(cells) < 7:
-            continue
-        nd = re.search(r"\d{4}-\d{2}-\d{2}", cells[6])
-        if cells[3] == "持仓":
-            held.append(km.group(1))
-        elif cells[3] in ("活跃", "观察") and nd and nd.group(0) <= day:
-            due.append(km.group(1))
-    out.append(Item("持仓：每个都有本次时间线", all(k in wrote for k in held),
+    held = [k for k in keys if re.search(rf"^\|\s*\[{re.escape(k)}\][^\n]*\|\s*持仓\s*\|", plan_index(run), re.M)]
+    lost = [k for k in keys if k not in wrote]
+    out.append(Item("持仓：每个都有本次时间线", not [k for k in held if k not in wrote],
                     f"缺：{'、'.join(k for k in held if k not in wrote)}"))
-    out.append(Item("到期检查：每个都有本次时间线", all(k in wrote for k in due),
-                    f"缺：{'、'.join(k for k in due if k not in wrote)}"))
-    keys = set(recall[0].get("keys", [])) if recall else set()
-    out.append(Item("回忆包覆盖持仓和到期项", set(held + due) <= keys,
-                    f"回忆包没有：{'、'.join(sorted(set(held + due) - keys))}"))
+    out.append(Item("名单上的每个文件都有本次时间线", not lost, f"缺：{'、'.join(lost)}（run {run}）"))
+    out.append(Item("名单冻结在本次改 INDEX 之前", all(e["ts"] >= plan["ts"] for e in rec.events(run)
+                                                     if e.get("op") in ("index.set", "index.stamp")),
+                    "index plan 要在任何 index 改动之前运行"))
     return out
+
+
+def plan_index(run: str) -> str:
+    """The INDEX rows as they are now, used only to tell which listed files are holdings."""
+    idx = JOURNAL / "watch" / "INDEX.md"
+    return idx.read_text(encoding="utf-8") if idx.exists() else ""
 
 
 EXTRA = {"E": check_e, "F": lambda t, d, r="": check_f(t, d), "G": lambda t, d, r="": check_g(t, d),
@@ -520,8 +545,7 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
     text = note.read_text(encoding="utf-8")
     m = re.search(r"(\d{4}-\d{2}-\d{2})", note.name)
     if fmt == "W":
-        stamp = re.search(r"^最近一次更新：.*?数据\s*(\d{4}-\d{2}-\d{2})", text, re.M)
-        return check_w(note, day or (stamp.group(1) if stamp else datetime_today()))
+        return check_w(note, day or datetime_today())
     day = day or (m.group(1) if m else "")
     full = text
     text = section(text, start)
@@ -548,7 +572,7 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
     if fmt != "B":
         items += mem
     items.append(Item("来源", bool(re.search(r"^\s*(?:[-*]\s*)?(?:#+\s*)?(?:\*\*)?来源|https?://", text, re.M)),
-                      "没有列来源（单独一行「来源：…」或链接；表格列名「发现来源」不算）"))
+                      "没有列来源（单独一行「来源：…」或链接；表格列名「发现来源」不算）", excusable=False))
     return items
 
 
@@ -560,7 +584,7 @@ def datetime_today() -> str:
 GATE_LINE = re.compile(r"^\s*skill 核对：\s*([A-HW])\s+(\S+\.md)(?:\s+--section\s+[\"“]?([^\"”\s]+)[\"”]?)?"
                        r"\s+(\d+)\s*/\s*(\d+)\s*通过\s*$", re.M)
 MAX_BLOCKS = 3      # consecutive blocks per session; then the answer goes out with a visible warning
-NOT_EXCUSABLE = ("数据时间行", "来源", "记忆：", "本次分析有自己的标题", "INDEX：", "本次 run")
+NOT_EXCUSABLE = ("数据时间行", "来源", "记忆", "本次分析有自己的标题", "INDEX：", "本次 run", "本次运行", "回忆包")
 TAIL_LINE = re.compile(r"^\s*(skill 核对：|未做（|[-*]\s*未做（)")
 
 
@@ -585,7 +609,7 @@ def turn_text(transcript: Path) -> str:
 
 def excused(item: Item, answer: str) -> bool:
     """A failed step is excused only when the answer names it: 「未做（<step name>：reason）」."""
-    if item.name.startswith(NOT_EXCUSABLE):
+    if not item.excusable or item.name.startswith(NOT_EXCUSABLE):
         return False
     return re.search(rf"未做（{re.escape(item.name)}\s*[：:]\s*[^）\s][^）\n]*）", answer) is not None
 
@@ -599,6 +623,30 @@ def run_keys(note: Path, start: str | None) -> list[str]:
     runs = set(RUN_ID.findall(text))
     last = {e["run_id"]: e for e in rec.events() if e.get("op") == "recall" and e.get("run_id") in runs}
     return [k for e in last.values() for k in e.get("keys", []) if k != "market"]
+
+
+def note_runs(fmt: str, note: Path, start: str | None) -> set[str]:
+    """Run ids a checked note section stands on (W: the run that froze the latest list)."""
+    if fmt == "W":
+        plans = [e for e in rec.events() if e.get("op") == "watch.plan"]
+        return {plans[-1]["run_id"]} if plans else set()
+    try:
+        return set(RUN_ID.findall(section(note.read_text(encoding="utf-8"), start)))
+    except SystemExit:
+        return set()
+
+
+def close_runs(answer: str) -> None:
+    """Mark the runs of an answer that went out as closed: they cannot write or back another answer."""
+    runs = set()
+    for g in GATE_LINE.finditer(answer):
+        if Path(g.group(2)).exists():
+            runs |= note_runs(g.group(1), Path(g.group(2)), g.group(3))
+    if runs:
+        with rec.locked():
+            closed = {e["run_id"] for e in rec.events() if e.get("op") == "run.close"}
+            for r in sorted(runs - closed):
+                rec.log_event(r, "run.close")
 
 
 def gate(answer: str) -> str | None:
@@ -627,7 +675,8 @@ def gate(answer: str) -> str | None:
     extra = [ln for ln in tail if ln.strip() and not TAIL_LINE.match(ln)]
     if extra:
         problems.append(f"skill 核对行必须在回答最后（之后只能有其他核对行和「未做（…）」行），之后还有：{extra[0][:60]}")
-    covered, expected = set(), set()
+    covered, expected, runs = set(), set(), set()
+    closed = {e["run_id"] for e in rec.events() if e.get("op") == "run.close"}
     for g in gates:
         fmt, note, start, n, total = g.group(1), Path(g.group(2)), g.group(3), g.group(4), g.group(5)
         if not note.exists():
@@ -638,6 +687,11 @@ def gate(answer: str) -> str | None:
         except SystemExit as exc:
             problems.append(f"{note}：{exc}")
             continue
+        cited = note_runs(fmt, note, start)
+        runs |= cited
+        done = sorted(cited & closed)
+        if done:
+            problems.append(f"{note}：run {'、'.join(done)} 的回答已经放行过；新的回答要重新 analyst_recall、另开一节")
         if fmt in "FG":
             text = note.read_text(encoding="utf-8")
             covered |= set(note_keys(fmt, note, text))
@@ -650,6 +704,8 @@ def gate(answer: str) -> str | None:
         if open_:
             problems.append(f"analyst_check {fmt} {note} 未通过（{real[0]}/{real[1]}）：\n"
                             + "\n".join(f"❌ {i.name}" + (f"：{i.detail}" if i.detail else "") for i in open_))
+    if len(runs) > 1:
+        problems.append(f"一次回答只能用一个 run（这次引用了 {'、'.join(sorted(runs))}）：多只持仓用同一次批量 analyst_recall")
     lost = sorted(expected - covered)
     if lost:
         problems.append(f"回忆包里的 {'、'.join(lost)} 没有对应的核对行（每只一份笔记、一行核对）")
@@ -672,10 +728,12 @@ def hook_main(stdin: str) -> int:
         counter = Path(tempfile.gettempdir()) / f"analyst_gate_{data.get('session_id', 'x')}"
         if reason is None:
             counter.unlink(missing_ok=True)
+            close_runs(answer or "")
             return 0
         n = int(counter.read_text()) + 1 if counter.exists() else 1
         if n > MAX_BLOCKS:
             counter.unlink(missing_ok=True)
+            close_runs(answer or "")
             print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查连续 {MAX_BLOCKS} 次未通过，这条回答没有通过核对，"
                                                f"不要当作完整分析：\n{reason[:800]}"}, ensure_ascii=False))
             return 0

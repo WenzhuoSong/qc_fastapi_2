@@ -145,9 +145,21 @@ class AnalystRecallTests(unittest.TestCase):
         self.assertNotIn("H-ULTA-2", text.split("open_ids:")[1].splitlines()[0])            # frozen 12-06
         self.assertNotIn("两次看多", text)                                                  # summary: today's only
         self.assertNotIn("Q3 财报", text)                                                   # timeline 12-03
+        with rec.locked():
+            rec.log_event("20261215-000000-aaaa", "recall", keys=["market"], mode="live", path="", header={})
         rec.falsifier_update("20261215-000000-aaaa", "F003", "出现反证", "12-15：XRT 涨")
         f3 = {f["id"]: f for f in ar.falsifiers("2026-12-14", replay=True)}["F003"]
-        self.assertEqual(f3["state"], "开着")                                               # logged on 12-15+ (today)
+        self.assertEqual((ar.is_open(f3), f3["result"]), (True, ""))                       # logged on 12-15+ (today)
+
+    def test_undated_sentences_take_the_date_before_them(self):
+        (self.j / "falsifiers.md").write_text(FALSIFIERS + "| F009 | 12-09 | 解释：x | y | 12-10 | 出现反证 | "
+                                              "12-09：前提成立；12-10：核心 0.2%；HYG 跌 2.05σ；原判断站不住 |\n", encoding="utf-8")
+        f = {f["id"]: f for f in ar.falsifiers("2026-12-09", replay=True)}["F009"]
+        self.assertEqual((f["state"], f["result"]), ("开着（截至 2026-12-09）", "12-09：前提成立"))
+        (self.j / "falsifiers.md").write_text(FALSIFIERS + "| F009 | 12-09 | 解释：x | y | 12-10 | 开着 | 先写的一句；12-10：z |\n",
+                                              encoding="utf-8")
+        f = {f["id"]: f for f in ar.falsifiers("2026-12-12", replay=True)}["F009"]
+        self.assertEqual(f["result"], "12-10：z")                  # text of unknown date is hidden
 
     def test_closed_after_cutoff_counts_as_open(self):
         (self.j / "watch" / "ULTA.md").write_text(WATCH.replace(

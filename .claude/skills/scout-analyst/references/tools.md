@@ -55,14 +55,18 @@ candidate, §3a on 深评 rows, the valuation path, the 先查 lines, this run's
 F's dated horizon; G's nine lines (one per line, each marked), verdict-consistent marks, for 符合计划 no pending
 plan parameter (broker cash / holdings may be pending), shares and a stop price; C: this run's new falsifiers, all
 cited in 明天验证什么; B's no-change line only after a full B section. For every format but B, the run binding:
-「记忆：」 with a recall pack and its `run_id`; the pack unaltered (sha256 and open ids equal to the logged recall);
+「记忆：」 with a recall pack and its `run_id`; the pack unaltered (body sha256, and every header field — keys,
+open_ids, open_ids_by_key, mode, cutoff — equal to the logged recall) and live, not a replay;
 covering the note's objects; cited by no other section (F / G batch packs: one note file per stock); a 「记忆复核」
 table for this note's open ids with a state legal for the id's kind, new evidence and an effect; for E / F / G a
 timeline line written by this run on each object's watch file, and a watch file for each 值得深评 / 支持 lead. W
-(`journal/watch/INDEX.md`): stamped by a run that recalled first, every 持仓 and due file updated by it. Exit 1 when
+(`journal/watch/INDEX.md`, `--date` = the Singapore review date): the latest `index plan` is today's, its recall
+covers the frozen list, every listed file got a timeline line from that run, and the plan came before any INDEX
+edit. Memory, run and data-time items are marked not excusable. Exit 1 when
 anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
-line and matching the real N/N; the answer needs its data-time line; every stock of a cited recall run needs its
-own line (F / G); failures excused only by name with a reason in 「未做（<step>：reason）」, never data time, sources
+line and matching the real N/N; the answer needs its data-time line; one run per answer, not already closed;
+every stock of a cited recall run needs its own line (F / G); on release (or the warning after three blocks) the
+run is closed; failures excused only by name with a reason in 「未做（<step>：reason）」, never data time, sources
 or 记忆; after three blocks the answer goes out with a `systemMessage` warning). Structural only.
 
 `scout/jobs/analyst_recall.py <KEY ...> [--alias KEY=Name] [--cutoff YYYY-MM-DD]` (keys: tickers, `theme-<name>`,
@@ -79,13 +83,15 @@ falsifiers written by then with their state from the event log (older rows: the 
 现状, 长期摘要 and the index are left out. It cannot see a note edited after its date. One-letter tickers match
 only as a word of their own (not S&P).
 
-`scout/jobs/analyst_record.py --run <run_id> …` is the only writer: `falsifier add --written MM-DD --kind
+`scout/jobs/analyst_record.py --run <run_id> …` is the only writer; it refuses an empty, unregistered, replay or
+closed run before touching any file: `falsifier add --written MM-DD --kind
 事实|解释|预期 --claim` with `--condition --due` (事实 / 解释) or `--direction --threshold --benchmark --deadline
-YYYY-MM-DD` (预期; threshold with a number), `falsifier update F### --state --result` (states by kind; an
+YYYY-MM-DD` (预期; threshold with a number, deadline after today, a backdated line marked 补录), `falsifier update F### --state --result` (states by kind; an
 explanation is never 成立), `hypothesis add KEY --type 经营|定价|价格 --text --weakens [--window --benchmark
 --evidence]` (价格 needs window and benchmark), `hypothesis close H-KEY-n --outcome 成立|削弱|被证伪|过期 --note`,
 `timeline KEY --text [--date]` (duplicates ignored), `watch new KEY --title --kind 个股|主题 --direction --status
 --source --plan --next [--window --members]` (file and INDEX row prepared together), `index KEY [--status
---direction --plan --next]` and `index stamp --text "…"`, `shadow add --ticker T [--theme theme-x] --depth --verdict
+--direction --plan --next]`, `index plan --session <NY day> --review <SG day>` (freezes the watch update's list;
+refused if the run's recall missed a file), `index stamp --text "…"`, read-only `due --review <SG day>`, `shadow add --ticker T [--theme theme-x] --depth --verdict
 [--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]`. One file
 lock, atomic replace, every write logged with its run.

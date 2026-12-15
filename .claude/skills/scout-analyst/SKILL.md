@@ -195,7 +195,10 @@ held) may follow in every case.
   lock, ids allocated there, atomic writes, each write logged in `journal/record_log.jsonl`): `falsifier add |
   update`, `hypothesis add | close`, `timeline`, `watch new`, `index` (INDEX rows and the 最近一次更新 stamp),
   `shadow add`. The checker accepts only what this run wrote (a timeline line written earlier the same day by
-  another run does not count) and a pack cited by no other section. Never hand-edit ids, INDEX rows or the
+  another run does not count) and a pack cited by no other section. Lifecycle: a run exists only after its
+  recall; a replay run (`--cutoff`) is read-only and its pack never backs a live note; when the Stop hook lets the
+  answer out, its run is closed — it can neither write nor back another answer, so every new answer (a follow-up
+  too) starts with a new recall. One answer uses one run (several holdings: one batch recall). Never hand-edit ids, INDEX rows or the
   shadow file; 现状 and 长期摘要 prose may be edited by hand.
 - **Watch files** (user's decision 2026-12-15: history is read, not only written). One per stock or theme,
   `journal/watch/<KEY>.md` (`theme-<name>` for themes, with a `- 成员：A、B、C` line; index `journal/watch/INDEX.md`):
@@ -214,14 +217,16 @@ held) may follow in every case.
   - 解释 — never 成立: 获得支持（independent evidence）/ 与观察一致 / 出现反证 / 无法区分 / 证据不足. "No
     counter-evidence appeared" is 与观察一致, not support.
   - 预期 — `--direction --threshold --benchmark --deadline YYYY-MM-DD` written in advance (the threshold has a
-    number): 成立 / 被证伪 / 过期. **Only 预期 lines count toward the hit rate**, reported with n; older untyped
+    number, the deadline after today in New York): 成立 / 被证伪 / 过期. A 预期 written for an earlier day is marked
+    补录 and never counts. **Only 预期 lines count toward the hit rate**, reported with n; older untyped
     lines never count.
   The 记忆复核 table follows the same kinds: an explanation is never 成立 there either.
   A falsified line is said plainly in the next C. `analyst_record` refuses a state the kind does not allow.
 - **Shadow record** (`journal/shadow.csv`, written only by `analyst_record shadow add`), columns
   `date,judged_at,ticker,origin,scout_signal_at_discovery,rule,signal_date,zone,stop,target,depth,verdict,main_reason,variant,catalyst,trap,window,benchmark,note,theme_key,run_id`:
   - **Themes**: one row per member stock with `--theme theme-<name>` (same `theme_key`), never an extra row for
-    the theme itself; scoring counts the theme once.
+    the theme itself; every member in the row's parentheses (else the watch file's 成员 line) needs its row;
+    scoring counts the theme once. `date` / `judged_at` are New York time, set by the tool.
   - **Scope**: every E table row and every eligible Scout signal (tested tier, window open) seen in an E answer or
     the close review, one row each, analysed or not: `depth` = 初筛 / 深评. `origin` = the first source (Scout
     board / Scout event / EDGAR / peer report / supply chain / index / insider / macro); `scout_signal_at_discovery`
@@ -263,7 +268,9 @@ looks small:
      「本次没有新证据：查了 …」, never left blank;
    - the records through `analyst_record --run <run_id>` (shadow rows, falsifiers, the watch-file timeline lines).
    G: the plan verdict and the execution facts are separate — broker cash and open orders 待确认 never turn
-   符合计划 into 数据不足; write `实际可下单股数：待确认（需美元可用现金 ≥ $X）`, and the stop as a price.
+   符合计划 into 数据不足. Under 仓位与止损 write separate fields: `计划仓位上限：N 股（由 … 决定）`,
+   `系统止损价：$P`, `止损距离：x %`, `实际可下单股数：待确认（需美元可用现金 ≥ $X）` — the price must follow
+   止损 / 止损价 directly.
    B: 「规则状态与上次（纽约 HH:MM）相同」 only after a full B section at that time with no 待确认 in its rule and
    order state.
 6. **Check**: `.venv/bin/python -m scout.jobs.analyst_check <A–H> <note> [--section "HH:MM"]`. Fix every ❌ and
@@ -275,8 +282,10 @@ looks small:
    message, reruns every such line, and sends the answer back when a line is missing or malformed, a count is
    wrong, a step failed without its own 未做, text follows the lines, or a stock of a cited recall run (F / G) has no
    line of its own; after three tries the answer goes out with a visible warning that it did not pass. The 07:40
-   watch update is format **W** (`analyst_check W journal/watch/INDEX.md`): INDEX stamped with its run, every
-   持仓 file and every file due for a check given a timeline line by that run.
+   watch update is format **W** (`analyst_check W journal/watch/INDEX.md`): `analyst_record due --review <SG
+   date>` lists the files due (every 持仓 file; 活跃 / 观察 / 休眠 due on or before that date or 每个交易日), the
+   recall covers them, `index plan` freezes the list before any INDEX edit, every listed file gets a timeline line
+   from the run, and `index stamp` is written only after the check passes.
 
 The check is structural (are the steps there, is every open hypothesis / falsifier reviewed with a state and
 evidence, are the records written), not a judgement of the analysis. When the user asks "哪些步骤没做", rerun it and

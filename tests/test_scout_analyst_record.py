@@ -1,5 +1,6 @@
 import tempfile
 import threading
+from datetime import datetime
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,9 +25,12 @@ class AnalystRecordTests(unittest.TestCase):
         (self.j / "falsifiers.md").write_text(FALSIFIERS, encoding="utf-8")
         (self.j / "watch" / "INDEX.md").write_text("| 文件 | 名称 | 方向 | 状态 | 发现来源 | 计划状态 | 下次检查 |\n|---|---|---|---|---|---|---|\n",
                                                    encoding="utf-8")
-        self.ps = [mock.patch.object(rec, "JOURNAL", self.j), mock.patch.object(ar, "JOURNAL", self.j)]
+        self.ps = [mock.patch.object(rec, "JOURNAL", self.j), mock.patch.object(ar, "JOURNAL", self.j),
+                   mock.patch.object(rec, "now", return_value=datetime.fromisoformat("2026-12-16T20:00:00+08:00"))]
         for p in self.ps:
             p.start()
+        with rec.locked():
+            rec.log_event("20261216-073000-aaaa", "recall", keys=["CHWY"], mode="live", path="", header={})
 
     def tearDown(self):
         for p in self.ps:
@@ -81,11 +85,37 @@ class AnalystRecordTests(unittest.TestCase):
         self.assertEqual(rec.hypothesis_add("20261216-073000-aaaa", "CHWY", "定价", "x", "y", "", "", ""), "H-CHWY-3")   # ids never reused
 
     def test_every_write_needs_a_run_and_is_logged(self):
+        before = (self.j / "falsifiers.md").read_text(encoding="utf-8")
+        for bad in (None, "", "20261216-000000-zzzz"):           # missing, empty, unregistered
+            with self.assertRaises(SystemExit):
+                rec.falsifier_add(bad, "12-16", "解释", "x", "y", "12-17")
+            with self.assertRaises(SystemExit):
+                rec.timeline(bad, "CHWY", "x", "2026-12-16")
+        self.assertEqual((self.j / "falsifiers.md").read_text(encoding="utf-8"), before)   # nothing written
+        with rec.locked():
+            rec.log_event("20261216-010000-rrrr", "recall", keys=["CHWY"], mode="replay", path="", header={})
         with self.assertRaises(SystemExit):
-            rec.falsifier_add(None, "12-16", "解释", "x", "y", "12-17")
+            rec.falsifier_add("20261216-010000-rrrr", "12-16", "解释", "x", "y", "12-17")   # replays are read-only
         fid = rec.falsifier_add("20261216-073000-aaaa", "12-16", "解释", "x", "y", "12-17")
-        ev = rec.events("20261216-073000-aaaa")
+        ev = [e for e in rec.events("20261216-073000-aaaa") if e["op"] != "recall"]
         self.assertEqual([(e["op"], e["id"]) for e in ev], [("falsifier.add", fid)])
+        with rec.locked():
+            rec.log_event("20261216-073000-aaaa", "run.close")
+        with self.assertRaises(SystemExit):                        # a closed run cannot write
+            rec.falsifier_add("20261216-073000-aaaa", "12-16", "解释", "x", "y", "12-17")
+
+    def test_expectations_are_dated_before_the_outcome(self):
+        r = "20261216-073000-aaaa"
+        with self.assertRaises(SystemExit):
+            rec.falsifier_add(r, "12-16", "预期", "x", direction="上行", threshold="5%", benchmark="SPY", deadline="2026-12-01")
+        late = rec.falsifier_add(r, "12-09", "预期", "x", direction="上行", threshold="5%", benchmark="SPY", deadline="2027-01-05")
+        row = [f for f in ar.falsifiers() if f["id"] == late][0]
+        self.assertIn("补录于 2026-12-16（不计命中率）", row["condition"])
+
+    def test_first_update_keeps_the_older_history_for_replay(self):
+        rec.falsifier_update("20261216-073000-aaaa", "F002", "出现反证", "12-16：HYG 跌 2.1σ")
+        base = [e for e in rec.events() if e["op"] == "falsifier.baseline"]
+        self.assertEqual([(e["id"], e["state"]) for e in base], [("F002", "开着")])
 
     def test_shadow_rows_get_theme_key_and_run(self):
         (self.j / "shadow.csv").write_text("date,judged_at,ticker,depth,verdict\n2026-12-08,,DIS,初筛,保留\n", encoding="utf-8")

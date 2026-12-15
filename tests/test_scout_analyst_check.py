@@ -1,5 +1,6 @@
 import io
 import json
+from datetime import datetime
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,11 @@ FULL_B = """## 10:00（纽约）B 盘中
 WATCH = "# {k}（X）\n\n## 现状\n- x\n\n## 开着的假设\n**假设 H-{k}-1**：x\n\n## 事件时间线（只追加）\n- {d} 复核\n\n## 已关闭\n（无）\n"
 
 
+def register(run: str, keys=("ULTA", "COO", "DE", "DOCU"), mode: str = "live") -> None:
+    with rec.locked():
+        rec.log_event(run, "recall", keys=list(keys), mode=mode, path="", header={})
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -95,9 +101,12 @@ class Base(unittest.TestCase):
         (self.j / "shadow.csv").write_text(SHADOW, encoding="utf-8")
         (self.j / "falsifiers.md").write_text("| 编号 | 写于 | 解释 | 条件 | 期限 | 状态 | 结果 |\n|---|---|---|---|---|---|---|\n"
                                               "| F007 | 12-08 | 解释：x | y | 12-12 | 开着 | |\n", encoding="utf-8")
-        self.ps = [mock.patch.object(ac, "JOURNAL", self.j), mock.patch.object(rec, "JOURNAL", self.j)]
+        self.ps = [mock.patch.object(ac, "JOURNAL", self.j), mock.patch.object(rec, "JOURNAL", self.j),
+                   mock.patch.object(rec, "now", return_value=datetime.fromisoformat("2026-12-09T23:30:00+08:00"))]
         for p in self.ps:
             p.start()
+        for r in ("20261209-090000-0000", "20261209-110000-ffff"):
+            register(r)
         self.pack({"CHWY": "", "NDAQ": "H-NDAQ-1 F007", "ULTA": "", "market": "F007"})
         rec.shadow_add(RUN, {"ticker": "CHWY", "depth": "深评", "verdict": "保留", "date": DAY})
         rec.shadow_add(RUN, {"ticker": "NDAQ", "depth": "初筛", "verdict": "线索", "date": DAY})
@@ -120,7 +129,7 @@ class Base(unittest.TestCase):
         if log:
             with rec.locked():
                 rec.log_event(run, "recall", keys=list(by_key), path=f"journal/data/{name}", cutoff=DAY, mode="live",
-                              sha256=ar.body_hash(text), open_ids=", ".join(ids) or "无")
+                              sha256=ar.body_hash(text), open_ids=", ".join(ids) or "无", header=ar.header(text))
         return path
 
     def watch(self, key: str, day: str = DAY, run: str | None = RUN) -> None:
@@ -325,19 +334,32 @@ class MemoryCheckTests(Base):
 
 
 class WatchUpdateTests(Base):
-    def test_every_holding_and_due_file_needs_this_runs_line(self):
+    INDEX = ("| 文件 | 名称 | 方向 | 状态 | 发现来源 | 计划状态 | 下次检查 |\n|---|---|---|---|---|---|---|\n"
+             "| [ULTA](ULTA.md) | ULTA | 看多 | 持仓 | x | y | 2026-12-20 |\n"
+             "| [COO](COO.md) | COO | 看多 | 活跃 | x | y | 2026-12-10（新加坡） |\n"
+             "| [DOCU](DOCU.md) | DOCU | 看多 | 休眠 | x | y | 2026-12-09 |\n"
+             "| [govit](govit.md) | 主题 | 看多 | 观察 | x | y | 每个交易日 |\n"
+             "| [XBI](XBI.md) | XBI | 看多 | 观察 | x | y | 2027-01-09 |\n")
+
+    def test_due_list_is_frozen_and_checked(self):
         idx = self.j / "watch" / "INDEX.md"
-        idx.write_text("| 文件 | 名称 | 方向 | 状态 | 发现来源 | 计划状态 | 下次检查 |\n|---|---|---|---|---|---|---|\n"
-                       "| [ULTA](ULTA.md) | ULTA | 看多 | 持仓 | x | y | 2026-12-20 |\n"
-                       "| [COO](COO.md) | COO | 看多 | 活跃 | x | y | 2026-12-09 |\n"
-                       "| [DOCU](DOCU.md) | DOCU | 看多 | 休眠 | x | y | 2027-01-09 |\n", encoding="utf-8")
+        idx.write_text(self.INDEX, encoding="utf-8")
+        self.assertEqual(rec.due_keys("2026-12-10"), ["ULTA", "COO", "DOCU", "govit"])   # SG review date, 休眠 due
         run = "20261209-200000-1111"
-        self.pack({"ULTA": "", "COO": ""}, name="recall_2026-12-09_200000-1111_w.md", run=run)
-        rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
-        self.assertIn("持仓：每个都有本次时间线", self.failed(ac.run("W", idx, None, DAY)))
-        for k in ("ULTA", "COO"):
+        register(run, keys=["ULTA", "COO"])
+        with self.assertRaises(SystemExit):                     # recall missed DOCU and govit
+            rec.index_plan(run, DAY, "2026-12-10")
+        run = "20261209-200500-2222"
+        register(run, keys=["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(run, DAY, "2026-12-10")
+        for k in ("ULTA", "COO", "DOCU"):
             self.watch(k, run=run)
-        self.assertEqual(self.failed(ac.run("W", idx, None, DAY)), [])
+        rec.index_set(run, "govit", next="2027-01-01")          # moving the date does not drop the duty
+        failed = self.failed(ac.run("W", idx, None, "2026-12-10"))
+        self.assertIn("名单上的每个文件都有本次时间线", failed)
+        self.watch("govit", run=run)
+        self.assertEqual(self.failed(ac.run("W", idx, None, "2026-12-10")), [])
+        self.assertIn("名单是这次（新加坡 2026-12-11）冻结的", self.failed(ac.run("W", idx, None, "2026-12-11")))
 
 
 class AnalystGateTests(Base):
