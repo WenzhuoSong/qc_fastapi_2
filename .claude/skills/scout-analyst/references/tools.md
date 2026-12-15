@@ -50,5 +50,15 @@ Report coverage by horizon and independently verify top rows, including split an
 
 `scout/jobs/analyst_check.py <A–H> <note> [--section HH:MM]` checks a note against the format's required steps
 (labels in order, the E table columns, 市场 / 新闻 / 产业 / 判断 per candidate, §3a on 深评 rows, the valuation path,
-the 先查 line, today's shadow rows; G's nine check lines and verdict-consistent marks; C's falsifier row). Exit 1
-when anything is missing. Structural only; it never judges the analysis. No database or network.
+the 先查 line, today's shadow rows; G's nine check lines and verdict-consistent marks; C's numbered falsifier row;
+for every format but B the 「记忆：」 line citing a recall pack of the note's date that covers its stock(s) or
+`market`, with every open id of the pack mentioned). Exit 1 when anything is missing. Structural only; it never
+judges the analysis. No database or network.
+
+`scout/jobs/analyst_recall.py <KEY ...> [--alias KEY=Name]` (keys: tickers, `theme-<name>`, `market`) writes
+`journal/data/recall_<date>_<keys>.md` from `journal/` alone: watch file (现状, 长期摘要, hypotheses `H-<KEY>-n`
+open / closed, last timeline lines), falsifiers naming the key (`F###`, open and closed), every shadow row, and
+every line of every note mentioning the ticker or its company name (from the watch file title or `--alias`), oldest
+first; `market` lists all open falsifiers, the last close note's 明天验证什么, the last weekly's 下周 part and the
+watch index. One-letter tickers match only as a word of their own (not S&P). First lines `keys:` / `open_ids:`
+are what analyst_check reads.

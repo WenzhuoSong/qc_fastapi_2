@@ -188,7 +188,15 @@ held) may follow in every case.
   on the same stock the same day appends a section), `journal/YYYY-MM-DD-<event>.md` (FOMC, CPI, payrolls, a
   holding's earnings). **Everything else (B, D, E, follow-up questions) appends to
   `journal/YYYY-MM-DD-intraday.md` under `## HH:MM（纽约）问题`**, or stays in chat only if it adds nothing.
-- **Falsifiers** (`journal/falsifiers.md`): one proposition per line, of one kind —
+- **Memory** (user's decision 2026-12-15: history is read, not only written). One file per stock or theme,
+  `journal/watch/<KEY>.md` (`theme-<name>` for themes; index `journal/watch/INDEX.md`), sections 现状（rewritten）/
+  长期摘要（timeline older than ~60 sessions condensed monthly in the Saturday H run; the timeline itself is never
+  cut）/ 开着的假设 / 事件时间线（append only）/ 已关闭（with outcome and date）. Hypotheses carry ids
+  `**假设 H-<KEY>-n**`, numbered on from the file's highest; a closed one moves to 已关闭 with its id. **Any**
+  answer that reaches a verdict on a stock or theme updates its file (a line in the timeline, 现状 if it changed;
+  a new file for a 值得深评 / 支持 lead), not only the 07:40 job.
+- **Falsifiers** (`journal/falsifiers.md`): table `| 编号 | 写于 | 解释 | 证伪条件 | 检查期限 | 状态 | 结果 |`, ids
+  `F###` taken as the highest + 1, never reused; one proposition per line, of one kind —
   事实（checked against that day's data, closed at once）/ 解释（获得支持 / 出现反证 / 证据不足）/
   预期（direction, threshold, deadline written in advance; 成立 / 被证伪 / 过期）. Only 预期 lines count toward the hit
   rate, reported with the sample size. A falsified line is said plainly in the next C.
@@ -211,16 +219,28 @@ looks small:
 
 1. **Route**: name the format (Step 1) and open its reference file now (`workflows.md` for A–D and H,
    `discovery.md` for E, `opportunity.md` for F and G's 机会本身, `trade-check.md` for G).
-2. **Gather**: every data step that format lists (E: Scout + EDGAR + `implied_screen` paths; F / deep E rows:
+2. **Recall** (before any new data): `.venv/bin/python -m scout.jobs.analyst_recall <keys>` — `market` for A, C,
+   D, H; the stock for F and G; every table ticker for E (one call, several keys). It writes
+   `journal/data/recall_<date>_<keys>.md`: the watch file (现状, 长期摘要, open / closed hypotheses), the falsifiers
+   naming it, every earlier shadow verdict, and every line of every earlier note that mentions it, months back.
+   Read it, and open the earlier notes it points to when they bear on today. For a stock also read Scout's own
+   history from `analyst.py ticker X` (ledger judgments and their scores, rule signals, events, your trades). The
+   note then carries one line `记忆：<recall path>；<what changed against before>`, and mentions **every id in the
+   pack's `open_ids`** with its state today (成立 / 削弱 / 无关 / 过期 / 进展). B is exempt (its memory is the
+   previous section).
+3. **Gather**: every data step that format lists (E: Scout + EDGAR + `implied_screen` paths; F / deep E rows:
    §3a with `implied_expectations`; G: `check_trade_idea`). A step that failed is retried once, then written as
    待确认 with what was tried.
-3. **Write the note first** (Step 4 file rules) with the format's exact labels — the E table and per-candidate
-   blocks go into the note, not only the chat — and the shadow / falsifier rows it requires.
-4. **Check**: `.venv/bin/python -m scout.jobs.analyst_check <A–H> <note> [--section "HH:MM"]`. Fix every ❌ and
+4. **Write the note first** (Step 4 file rules) with the format's exact labels — the E table and per-candidate
+   blocks go into the note, not only the chat — the shadow / falsifier rows it requires, and the watch-file update.
+5. **Check**: `.venv/bin/python -m scout.jobs.analyst_check <A–H> <note> [--section "HH:MM"]`. Fix every ❌ and
    rerun; a step that truly cannot be done stays ❌ and is named in the answer as `未做（原因）`.
-5. **Answer** from the checked note, ending with one line: `skill 核对：N/N 通过` (or the ❌ items as 未做（原因）).
+6. **Answer** from the checked note, ending with one line `skill 核对：<格式> <笔记路径> [--section HH:MM] N/N 通过`
+   (or the ❌ items as 未做（原因）). The Stop hook (`.claude/settings.json`) reruns the check on that line and
+   blocks an answer with a data-time line that lacks it or fails it.
 
-The check is structural (are the steps there), not a judgement of the analysis. When the user asks
+The check is structural (are the steps there, is every open hypothesis / falsifier addressed), not a judgement
+of the analysis. When the user asks
 "哪些步骤没做", rerun it and answer from its output.
 
 ## Boundaries

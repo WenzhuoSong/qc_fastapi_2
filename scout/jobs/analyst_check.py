@@ -7,7 +7,9 @@
 Formats A-H as in `.claude/skills/scout-analyst/SKILL.md`. For notes appended to `YYYY-MM-DD-intraday.md`
 (B, D, E) the last `## ` section is checked unless `--section` names the start of another heading. Prints one
 line per required step (✅ / ❌ with what is missing) and exits 1 when any step fails. Structural only: it checks
-that each required step is present in the note, never whether the analysis is right. Reads the note,
+that each required step is present in the note, never whether the analysis is right. Every format but B needs a
+「记忆：」line citing a recall pack (`scout.jobs.analyst_recall`) of its date that covers the note's stock(s) or
+`market`, and the note must mention every open hypothesis / falsifier id in that pack. Reads the note, the pack,
 `journal/shadow.csv` and `journal/falsifiers.md`; writes nothing. No database, no network.
 
 `--hook` is the Claude Code Stop hook (`.claude/settings.json`): it reads the hook input on stdin, and when the
@@ -229,12 +231,64 @@ def check_c(text: str, day: str) -> list[Item]:
     path = JOURNAL / "falsifiers.md"
     rows = path.read_text(encoding="utf-8") if path.exists() else ""
     mmdd = day[5:]
-    return [Item("falsifiers.md 有今天写的命题", re.search(rf"^\|\s*{mmdd}\b", rows, re.M) is not None,
-                 f"journal/falsifiers.md 没有写于 {mmdd} 的条目")]
+    return [Item("falsifiers.md 有今天写的命题（带编号）",
+                 re.search(rf"^\|\s*F\d{{3,}}\s*\|\s*{mmdd}\b", rows, re.M) is not None,
+                 f"journal/falsifiers.md 没有写于 {mmdd}、带编号 F### 的条目")]
 
 
 def check_b(text: str, day: str) -> list[Item]:
     return []
+
+
+MEMORY_LINE = re.compile(r"^\s*[-*]?\s*(?:\*\*)?记忆(?:\*\*)?\s*[：:](.*)$", re.M)
+RECALL_PATH = re.compile(r"journal/data/recall_(\d{4}-\d{2}-\d{2})_[^\s）)，,`]+\.md")
+RECALL_MAX_DAYS = 4         # a close note for Friday's session is written on Saturday / Sunday morning
+
+
+def note_keys(fmt: str, note: Path, text: str) -> list[str]:
+    """The recall keys a note must cover: `market` for market formats, the stock for F / G, every table row for E."""
+    if fmt in "ACDH":
+        return ["market"]
+    if fmt in "FG":
+        m = re.match(r"\d{4}-\d{2}-\d{2}-([A-Za-z0-9.]+|theme-[a-z0-9\-]+)(?:-[a-z]+)?\.md$", note.name)
+        return [m.group(1).upper() if m and not m.group(1).startswith("theme-") else m.group(1)] if m else []
+    if fmt == "E":
+        _, rows = table_rows(block(text, "候选表", SECTIONS["E"]))
+        return [ticker_of(r[0]) for r in rows if r and ticker_of(r[0])]
+    return []
+
+
+def memory(fmt: str, note: Path, text: str, day: str) -> list[Item]:
+    """「记忆：」line citing a recall pack of this note's date with the right keys; every open id in it mentioned."""
+    from datetime import date as _d
+    m = MEMORY_LINE.search(text)
+    if not m:
+        return [Item("记忆：引用回忆包", False,
+                     "缺「记忆：journal/data/recall_<日期>_<键>.md；和以前比的变化」一行（先运行 scout.jobs.analyst_recall）")]
+    packs = [(JOURNAL / "data" / Path(p.group(0)).name, p.group(1)) for p in RECALL_PATH.finditer(m.group(1))]
+    out = [Item("记忆：引用回忆包", bool(packs), "「记忆：」行里没有 journal/data/recall_….md 路径")]
+    if not packs:
+        return out
+    missing = [str(p) for p, _ in packs if not p.exists()]
+    out.append(Item("记忆：回忆包存在", not missing, f"不存在：{'、'.join(missing)}"))
+    if day:
+        late = [str(p) for p, d in packs if not 0 <= (_d.fromisoformat(d) - _d.fromisoformat(day)).days <= RECALL_MAX_DAYS]
+        out.append(Item("记忆：回忆包是这次生成的", not late, f"日期不在笔记日期后 {RECALL_MAX_DAYS} 天内：{'、'.join(late)}"))
+    rest = RECALL_PATH.sub("", m.group(1))
+    out.append(Item("记忆：写了和以前比的变化", len(re.sub(r"[\s；;，,、。]", "", rest)) >= 8, "路径之后要写和以前比有什么变化"))
+    keys, ids = set(), []
+    for p, _ in packs:
+        if p.exists():
+            head = p.read_text(encoding="utf-8")[:4000]
+            k = re.search(r"^keys:\s*(.*)$", head, re.M)
+            i = re.search(r"^open_ids:\s*(.*)$", head, re.M)
+            keys |= {x.strip() for x in (k.group(1) if k else "").split(",") if x.strip()}
+            ids += [x.strip() for x in (i.group(1) if i else "").split(",") if x.strip() and x.strip() != "无"]
+    need = [k for k in note_keys(fmt, note, text) if k not in keys]
+    out.append(Item("记忆：回忆包覆盖本笔记的对象", not need, f"回忆包没有：{'、'.join(need)}"))
+    dropped = [i for i in dict.fromkeys(ids) if not re.search(rf"(?<![A-Za-z0-9\-]){re.escape(i)}(?![0-9])", text)]
+    out.append(Item("记忆：开着的假设 / 证伪项逐条写了", not dropped, f"笔记里没有提到：{'、'.join(dropped)}"))
+    return out
 
 
 EXTRA = {"E": check_e, "F": check_f, "G": check_g, "C": check_c, "B": check_b}
@@ -250,6 +304,8 @@ def run(fmt: str, note: Path, start: str | None, day: str | None) -> list[Item]:
         return common(text) + [Item("B 无变化的一行格式", True)]
     items = common(text) + sections(text, fmt)
     items += EXTRA.get(fmt, lambda t, d: [])(text, day)
+    if fmt != "B":
+        items += memory(fmt, note, text, day)
     items.append(Item("来源", bool(re.search(r"来源|https?://", text)), "没有列来源"))
     return items
 
