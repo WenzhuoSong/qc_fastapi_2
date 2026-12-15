@@ -199,7 +199,9 @@ held) may follow in every case.
   recall; a replay run (`--cutoff`) is read-only and its pack never backs a live note; when the Stop hook lets the
   answer out, its run is closed — it can neither write nor back another answer, so every new answer (a follow-up
   too) starts with a new recall. Replays show a falsifier from the day the tool recorded it (a 补录 line is
-  invisible before), and a theme (its members, a stock's membership) only from its first record. One answer uses one run (several holdings: one batch recall). Never hand-edit ids, INDEX rows or the
+  invisible before), and a theme (its members, a stock's membership) only from its first record; a timeline line backfilled under
+  an earlier date shows only from the day it was written. A theme's member list has no history: replays use
+  today's list and the pack says so. Every write is stamped in New York time (freeze, first record, closing). One answer uses one run (several holdings: one batch recall). Never hand-edit ids, INDEX rows or the
   shadow file; 现状 and 长期摘要 prose may be edited by hand.
 - **Watch files** (user's decision 2026-12-15: history is read, not only written). One per stock or theme,
   `journal/watch/<KEY>.md` (`theme-<name>` for themes, with a `- 成员：A、B、C` line; index `journal/watch/INDEX.md`):
@@ -228,7 +230,10 @@ held) may follow in every case.
   - **Themes**: one row per member stock with `--theme theme-<name>` (same `theme_key`), never an extra row for
     the theme itself; the members are the watch file's structured `- 成员：A、B` line (a new theme: `watch new
     --members` first; without a file, the row's parentheses, where only pieces starting with a ticker count);
-    every member needs its row; scoring counts the theme once. `date` / `judged_at` are the New York time of the
+    every member needs its row, even when the answer studied only two of them — rows for members not studied
+    say so (`--depth 成员` or a note), so scoring can tell studied rows from membership rows; a retry of the same
+    row in a run is a no-op, a different row for the same (run, theme, ticker) is refused; scoring counts the theme
+    once. `date` / `judged_at` are the New York time of the
     write, set by the tool and never by hand.
   - **Scope**: every E table row and every eligible Scout signal (tested tier, window open) seen in an E answer or
     the close review, one row each, analysed or not: `depth` = 初筛 / 深评. `origin` = the first source (Scout
@@ -289,7 +294,9 @@ looks small:
    date>` lists the files due (every 持仓 file; 活跃 / 观察 / 休眠 due on or before that date or 每个交易日), the
    recall covers them, `index plan` freezes the list once per run before any INDEX edit, every listed file gets a
    timeline line from the run dated the frozen New York session (no change is still a line: what was checked,
-   nothing found), and `index stamp` refuses until that check passes; the hook wants the stamp of this run. Every W
+   nothing found), and `index stamp` (no date of yours: the tool writes it) refuses until that check passes. The
+   list belongs to the New York session: a rerun after an interruption inherits what the earlier run owed. The gate
+   line names the run (`skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and closes only it. Every W
    item is not excusable.
 
 The check is structural (are the steps there, is every open hypothesis / falsifier reviewed with a state and

@@ -324,6 +324,8 @@ def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[
         open_ids += [h for h, _ in t_open if h not in open_ids]
         L += [f"#### 所属主题 {th} 的开着的假设"] + ([c for _, c in t_open] or ["（无）"])
     if key.startswith("theme-") and text:
+        if replay:
+            L.append("（回放：主题成员名单没有历史版本，下面用的是今天的名单）")
         for m in members(key, cut):
             m_open = [(h, c) for h, c, op in hypotheses(watch_text(m, cut), cut) if op]
             m_fs = [f for f in falsifiers_for(m, aliases(m, []), cutoff, replay) if is_open(f)]
@@ -334,8 +336,10 @@ def stock_block(key: str, extra: list[str], cutoff: str, replay: bool) -> tuple[
     L += [f"#### 最近的判断（shadow.csv，最近 {LAST_VERDICTS} 条）"] + ([fmt_s(r) for r in rows[-LAST_VERDICTS:]] or ["（无）"])
     if text:
         timeline = next((v for k, v in secs.items() if k.startswith("事件时间线")), "")
+        later = {e.get("line") for e in rec.events() if e.get("op") == "timeline" and e.get("key") == key
+                 and (e.get("recorded") or rec.ny_date(e["ts"])) > cutoff} if replay else set()
         entries = [ln for ln in timeline.splitlines() if ln.strip().startswith("-")
-                   and (line_date(Path("x"), ln) or "9999") <= cutoff]
+                   and (line_date(Path("x"), ln) or "9999") <= cutoff and ln.strip() not in later]
         L += [f"#### 事件时间线（共 {len(entries)} 条，最近 {LAST_TIMELINE} 条）"] + entries[-LAST_TIMELINE:]
 
     L.append("### 第二层（相关时读）")

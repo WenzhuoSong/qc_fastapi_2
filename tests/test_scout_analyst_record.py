@@ -129,6 +129,23 @@ class AnalystRecordTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             rec.shadow_add("20261216-073000-aaaa", {"ticker": "X", "depth": "初筛", "verdict": "保留", "nope": "1"})
 
+    def test_shadow_retry_is_a_no_op_and_a_conflict_fails(self):
+        (self.j / "shadow.csv").write_text("date,judged_at,ticker,depth,verdict\n", encoding="utf-8")
+        r = "20261216-073000-aaaa"
+        row = {"ticker": "BAH", "theme_key": "theme-govit", "depth": "成员", "verdict": "保留"}
+        rec.shadow_add(r, row)
+        rec.shadow_add(r, row)
+        self.assertEqual((self.j / "shadow.csv").read_text(encoding="utf-8").count(",BAH,"), 1)
+        with self.assertRaises(SystemExit):
+            rec.shadow_add(r, {**row, "verdict": "支持"})
+
+    def test_notes_carry_new_york_times(self):
+        rec.watch_new("20261216-073000-aaaa", "CHWY", "Chewy", "个股", "看多", "活跃", "EDGAR", "无", "", "2026-12-20", "")
+        rec.hypothesis_add("20261216-073000-aaaa", "CHWY", "经营", "x", "y")
+        text = (self.j / "watch" / "CHWY.md").read_text(encoding="utf-8")
+        self.assertIn("首次记录：2026-12-16 07:00 纽约", text)         # Singapore 20:00 = New York 07:00
+        self.assertIn("（2026-12-16 07:00 纽约 冻结）", text)
+
     def test_index_row_and_stamp(self):
         rec.watch_new("20261216-073000-aaaa", "CHWY", "Chewy", "个股", "看多", "活跃", "EDGAR", "计划未覆盖", "", "2026-12-20", "")
         rec.index_set("20261216-073000-aaaa", "CHWY", status="观察", next="2027-01-05")

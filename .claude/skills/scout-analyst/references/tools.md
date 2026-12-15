@@ -63,7 +63,9 @@ timeline line written by this run on each object's watch file, and a watch file 
 (`journal/watch/INDEX.md`, `--date` = the Singapore review date): the run is the latest open one that froze a
 list for that date (exactly once); its recall pack exists unaltered and covers the list; every listed file got a
 timeline line from that run dated the frozen session and present in the file; the plan came before any INDEX edit
-(by log order). The hook also wants the INDEX stamp of that run. Memory, run and data-time items are marked not excusable. Exit 1 when
+(by log order); only lines inside 「事件时间线」 count, and lines of the session's earlier runs count. Pass `--run <id>`
+(and write it in the gate line: `skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and
+closes that run only and wants its completion stamp. Memory, run and data-time items are marked not excusable. Exit 1 when
 anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
 line and matching the real N/N; the answer needs its data-time line; one run per answer, not already closed;
 every stock of a cited recall run needs its own line (F / G); on release (or the warning after three blocks) the
@@ -92,8 +94,9 @@ explanation is never 成立), `hypothesis add KEY --type 经营|定价|价格 --
 --evidence]` (价格 needs window and benchmark), `hypothesis close H-KEY-n --outcome 成立|削弱|被证伪|过期 --note`,
 `timeline KEY --text [--date]` (duplicates ignored), `watch new KEY --title --kind 个股|主题 --direction --status
 --source --plan --next [--window --members]` (file and INDEX row prepared together), `index KEY [--status
---direction --plan --next]`, `index plan --session <NY day> --review <SG day>` (freezes the watch update's list;
-refused if the run's recall missed a file), `index stamp --text "…"` (refused unless the run's W check passes, checked inside the lock), read-only `due --review <SG day>`, `shadow add --ticker T [--theme theme-x] --depth --verdict
+--direction --plan --next]`, `index plan --session <NY day> --review <SG day>` (freezes the watch update's list for that session;
+the session must be the latest closed one and the review today in Singapore; a retry inherits every file an earlier
+unfinished run of the session owed; refused once the session is stamped, or if the run's recall missed a file), `index stamp` (the tool writes the stamp: Singapore time, the frozen session, the run id; refused unless the run's W check passes, checked inside the lock; `--text` may only repeat the frozen session), read-only `due --review <SG day>`, `shadow add --ticker T [--theme theme-x] --depth --verdict
 [--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]` (date,
 judged_at and run_id are written by the tool in New York time; overriding them is refused). One file
 lock, atomic replace, every write logged with its run.

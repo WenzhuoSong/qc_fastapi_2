@@ -50,6 +50,24 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
+SGT = ZoneInfo("Asia/Singapore")
+
+
+def ny_stamp() -> str:
+    """The New York time of a write as written into the notes (freeze dates, first record, closings)."""
+    return ny_now().strftime("%Y-%m-%d %H:%M") + " 纽约"
+
+
+def last_session(at: datetime | None = None) -> str:
+    """The latest US equity session closed by `at` (New York): before 16:00 the day before, then back to a
+    trading day."""
+    from datetime import timedelta
+    from scout.market_calendar import is_us_equity_trading_day
+    t = (at or ny_now()).astimezone(NY)
+    d = t.date() - timedelta(days=1 if t.hour < 16 else 0)
+    while not is_us_equity_trading_day(d):
+        d -= timedelta(days=1)
+    return d.isoformat()
 
 JOURNAL = Path("journal")
 KINDS = ("事实", "解释", "预期")
@@ -267,7 +285,7 @@ def hypothesis_add(run: str, key: str, htype: str, text: str, weakens: str, wind
         full = path.read_text(encoding="utf-8")
         nums = [int(n) for n in re.findall(rf"\*\*假设\s+H-{re.escape(key)}-(\d+)", full)]
         hid = f"H-{key}-{(max(nums) if nums else 0) + 1}"
-        stamp = now().strftime("%Y-%m-%d %H:%M")
+        stamp = ny_stamp()
         chunk = (f"**假设 {hid}｜{htype}**（{stamp} 冻结）：{text}\n\n"
                  + (f"**已核实证据**：{evidence}\n\n" if evidence else "")
                  + f"**什么结果会削弱它**：{weakens}\n\n"
@@ -304,7 +322,7 @@ def hypothesis_close(run: str, hid: str, outcome: str, note: str) -> str:
         rest = (body[: hm.start()] + body[end:]).strip()
         secs[i] = (secs[i][0], (rest or "（无）") + "\n\n")
         closed = strip_none(secs[j][1]).strip()
-        day = now().date().isoformat()
+        day = ny_now().date().isoformat()
         secs[j] = (secs[j][0], (closed + "\n\n" if closed else "") + f"{chunk}\n\n**结果**：{outcome}（{day}）：{note}\n")
         write_atomic(path, join_sections(head, secs))
         log_event(run, "hypothesis.close", id=hid, key=m.group(1), outcome=outcome, note=note)
@@ -326,7 +344,7 @@ def timeline(run: str, key: str, text: str, day: str | None) -> str:
         if line not in secs[i][1].splitlines():
             secs[i] = (secs[i][0], secs[i][1].rstrip("\n") + "\n" + line + "\n\n")
             write_atomic(path, join_sections(head, secs))
-        log_event(run, "timeline", key=key, line=line, session=day)
+        log_event(run, "timeline", key=key, line=line, session=day, recorded=ny_now().date().isoformat())
     return str(path)
 
 
@@ -339,14 +357,14 @@ def watch_new(run: str, key: str, title: str, kind: str, direction: str, status:
         if path.exists():
             raise SystemExit(f"{path} exists")
         path.parent.mkdir(parents=True, exist_ok=True)
-        stamp = now().strftime("%Y-%m-%d %H:%M")
+        stamp = ny_stamp()
         cur = [f"- 发现来源：{source}", f"- 计划状态：{plan}", f"- 观察期限：{window or '待定'}", f"- 下次检查：{nxt}"]
         if members:
             cur.insert(0, f"- 成员：{members}")
         name = f"主题：{title}（{members}）" if kind == "主题" else f"{key}（{title}）"
         text = (f"# {name}\n\n类型：{kind}｜方向：{direction}｜状态：{status}｜首次记录：{stamp}\n\n## 现状\n"
                 + "\n".join(cur) + "\n\n## 长期摘要\n（无）\n\n## 开着的假设\n（无）\n\n## 事件时间线（只追加）\n"
-                + f"- {now().date().isoformat()} 建档\n\n## 已关闭\n（无）\n")
+                + f"- {ny_now().date().isoformat()} 建档\n\n## 已关闭\n（无）\n")
         idx = JOURNAL / "watch" / "INDEX.md"
         new_idx = None
         if idx.exists():
@@ -380,9 +398,10 @@ def index_set(run: str, key: str, **fields: str) -> str:
     raise SystemExit(f"no INDEX row for {key}")
 
 
-def index_stamp(run: str, text: str) -> str:
-    """Replace the INDEX's 「最近一次更新：…」 line: the watch update's completion stamp. Refused unless the run froze a
-    list and the W check of that list passes (run inside the lock, so nothing changes in between)."""
+def index_stamp(run: str, text: str | None = None) -> str:
+    """Write the INDEX's 「最近一次更新：…」 line, the watch update's completion stamp. The tool writes it (Singapore
+    time now, the frozen New York session, the run); a text passed in may only repeat that session. Refused unless
+    the run froze a list and the W check of that list passes (inside the lock, so nothing changes in between)."""
     from scout.jobs import analyst_check as ac
     idx = JOURNAL / "watch" / "INDEX.md"
     require_run(run)
@@ -391,15 +410,20 @@ def index_stamp(run: str, text: str) -> str:
         plans = [e for e in events(run) if e.get("op") == "watch.plan"]
         if not plans:
             raise SystemExit(f"run {run} froze no list (index plan): nothing to stamp")
-        failed = [i for i in ac.check_w_run(run, plans[-1]["review"]) if not i.ok]
+        plan = plans[-1]
+        said = re.findall(r"数据\s*(\d{4}-\d{2}-\d{2})", text or "")
+        if any(d != plan["session"] for d in said):
+            raise SystemExit(f"the stamp text names {said}, the frozen session is {plan['session']}")
+        failed = [i for i in ac.check_w_run(run, plan["review"]) if not i.ok]
         if failed:
             raise SystemExit("not stamped, the W check fails:\n" + "\n".join(f"❌ {i.name}：{i.detail}" for i in failed))
+        sg = now().astimezone(SGT).strftime("%Y-%m-%d %H:%M")
+        line = f"最近一次更新：{sg} 新加坡（数据 {plan['session']} 收盘）（run_id：{run}）"
         body = idx.read_text(encoding="utf-8")
-        line = f"最近一次更新：{clean('text', text)}（run_id：{run}）"
         body = re.sub(r"^最近一次更新：.*$", line, body, flags=re.M) if re.search(r"^最近一次更新：", body, re.M) \
             else body.rstrip("\n") + "\n\n" + line + "\n"
         write_atomic(idx, body)
-        log_event(run, "index.stamp", text=text)
+        log_event(run, "index.stamp", session=plan["session"], review=plan["review"], text=line)
     return str(idx)
 
 
@@ -421,22 +445,40 @@ def due_keys(review: str, text: str | None = None) -> list[str]:
     return out
 
 
+def session_events(session: str) -> list[dict]:
+    return [e for e in events() if e.get("session") == session and e.get("op") in ("watch.plan", "index.stamp")]
+
+
 def index_plan(run: str, session: str, review: str) -> list[str]:
-    """Freeze the watch update's to-do list for this run (before any INDEX edit)."""
+    """Freeze the watch update's to-do list for a New York session, once per run, before any INDEX edit. The list
+    belongs to the session: a retry inherits every file an earlier, unfinished run of the same session had to do
+    (edits to the INDEX in between cannot drop one); a session already stamped complete takes no new list. The
+    session must be the latest closed one and the review date Singapore's today."""
     for d in (session, review):
         date.fromisoformat(d)
+    if session != last_session():
+        raise SystemExit(f"--session {session} is not the latest closed New York session ({last_session()})")
+    if review != now().astimezone(SGT).date().isoformat():
+        raise SystemExit(f"--review {review} is not today in Singapore ({now().astimezone(SGT).date()})")
     require_run(run)
     with locked():
         require_run(run)
         if any(e.get("op") == "watch.plan" for e in events(run)):
             raise SystemExit(f"run {run} already froze its list; a run freezes once")
-        keys = due_keys(review)
+        earlier = session_events(session)
+        if any(e["op"] == "index.stamp" for e in earlier):
+            raise SystemExit(f"session {session} is already stamped complete")
+        keys = []
+        for k in [k for e in earlier if e["op"] == "watch.plan" for k in e.get("keys", [])] + due_keys(review):
+            if k not in keys:
+                keys.append(k)
         recall = [e for e in events(run) if e.get("op") == "recall"][-1]
         missed = [k for k in keys if k not in recall.get("keys", [])]
         if missed:
-            raise SystemExit(f"the recall of run {run} misses {missed}: rerun analyst_recall with every due key "
-                             f"({' '.join(keys)})")
-        log_event(run, "watch.plan", keys=keys, session=session, review=review)
+            raise SystemExit(f"the recall of run {run} misses {missed} (the session's list, inherited from earlier "
+                             f"runs included): rerun analyst_recall with {' '.join(keys)}")
+        log_event(run, "watch.plan", keys=keys, session=session, review=review,
+                  inherited=[e["run_id"] for e in earlier if e["op"] == "watch.plan"])
     return keys
 
 
@@ -467,7 +509,17 @@ def shadow_add(run: str, fields: dict[str, str]) -> str:
             if not fields.get(need):
                 raise SystemExit(f"--{need} is required")
         body = [r + [""] * (len(header) - len(r)) for r in rows[1:]]
-        body.append([fields.get(c, "") for c in header])
+        new = [fields.get(c, "") for c in header]
+        ix = {c: i for i, c in enumerate(header)}
+        same = [r for r in body if r[ix["run_id"]] == run and r[ix["ticker"]] == fields["ticker"]
+                and r[ix["theme_key"]] == fields.get("theme_key", "")]
+        if same:        # one row per (run, theme, ticker): a retry with the same content is a no-op
+            keep = [c for c in header if c not in ("date", "judged_at")]
+            if all(same[0][ix[c]] == new[ix[c]] for c in keep):
+                return fields["ticker"]
+            raise SystemExit(f"run {run} already has a different shadow row for {fields['ticker']} "
+                             f"(theme {fields.get('theme_key') or '-'}): one row per run, theme and ticker")
+        body.append(new)
         out = io.StringIO()
         w = csv.writer(out, lineterminator="\n")
         w.writerow(header)
@@ -515,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     for a in ("window", "members"):
         wn.add_argument(f"--{a}", default="")
     ix = sub.add_parser("index")
-    ix.add_argument("key", help="ticker / theme key; 'stamp' with --text for the 最近一次更新 line; "
+    ix.add_argument("key", help="ticker / theme key; 'stamp' for the completion stamp (written by the tool); "
                                 "'plan' with --session --review to freeze the watch update's list")
     for a in ("direction", "status", "plan", "next", "text", "session", "review"):
         ix.add_argument(f"--{a}", default="")
@@ -550,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.what == "index" and a.key == "plan":
         out = " ".join(index_plan(r, a.session, a.review))
     elif a.what == "index":
-        out = index_stamp(r, a.text) if a.key == "stamp" else index_set(
+        out = index_stamp(r, a.text or None) if a.key == "stamp" else index_set(
             r, a.key, direction=a.direction, status=a.status, plan=a.plan, next=getattr(a, "next"))
     else:
         fields = {"ticker": a.ticker, "theme_key": a.theme, "origin": a.origin, "depth": a.depth, "verdict": a.verdict,

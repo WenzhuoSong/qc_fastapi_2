@@ -93,6 +93,8 @@ def register(run: str, keys=("ULTA", "COO", "DE", "DOCU"), mode: str = "live") -
 
 
 class Base(unittest.TestCase):
+    CLOCK = "2026-12-09T23:30:00+08:00"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.j = Path(self.tmp.name)
@@ -102,7 +104,7 @@ class Base(unittest.TestCase):
         (self.j / "falsifiers.md").write_text("| 编号 | 写于 | 解释 | 条件 | 期限 | 状态 | 结果 |\n|---|---|---|---|---|---|---|\n"
                                               "| F007 | 12-08 | 解释：x | y | 12-12 | 开着 | |\n", encoding="utf-8")
         self.ps = [mock.patch.object(ac, "JOURNAL", self.j), mock.patch.object(rec, "JOURNAL", self.j),
-                   mock.patch.object(rec, "now", return_value=datetime.fromisoformat("2026-12-09T23:30:00+08:00"))]
+                   mock.patch.object(rec, "now", return_value=datetime.fromisoformat(self.CLOCK))]
         for p in self.ps:
             p.start()
         for r in ("20261209-090000-0000", "20261209-110000-ffff"):
@@ -343,17 +345,26 @@ class WatchUpdateTests(Base):
              "| [govit](govit.md) | 主题 | 看多 | 观察 | x | y | 每个交易日 |\n"
              "| [XBI](XBI.md) | XBI | 看多 | 观察 | x | y | 2027-01-09 |\n")
 
+    CLOCK = "2026-12-10T07:40:00+08:00"                       # Singapore 12-10 07:40 = New York 12-09 18:40
+
+    def setUp(self):
+        super().setUp()
+        self.idx = self.j / "watch" / "INDEX.md"
+        self.idx.write_text(self.INDEX, encoding="utf-8")
+
+    def start(self, run: str, keys) -> str:
+        self.pack({k: "" for k in keys}, name=f"recall_2026-12-09_{run[9:15]}-{run[-4:]}_w.md", run=run)
+        return run
+
     def test_due_list_is_frozen_and_checked(self):
-        idx = self.j / "watch" / "INDEX.md"
-        idx.write_text(self.INDEX, encoding="utf-8")
         review = "2026-12-10"
         self.assertEqual(rec.due_keys(review), ["ULTA", "COO", "DOCU", "govit"])     # SG review date, 休眠 due
-        short = "20261209-200000-1111"
-        self.pack({"ULTA": "", "COO": ""}, name="recall_2026-12-09_200000-1111_w.md", run=short)
+        short = self.start("20261209-200000-1111", ["ULTA", "COO"])
         with self.assertRaises(SystemExit):                     # recall missed DOCU and govit
             rec.index_plan(short, DAY, review)
-        run = "20261209-200500-2222"
-        self.pack({k: "" for k in ("ULTA", "COO", "DOCU", "govit")}, name="recall_2026-12-09_200500-2222_w.md", run=run)
+        run = self.start("20261209-200500-2222", ["ULTA", "COO", "DOCU", "govit"])
+        with self.assertRaises(SystemExit):                     # not the latest closed session
+            rec.index_plan(run, "2026-12-08", review)
         rec.index_plan(run, DAY, review)
         with self.assertRaises(SystemExit):                     # one list per run
             rec.index_plan(run, DAY, review)
@@ -361,21 +372,67 @@ class WatchUpdateTests(Base):
             self.watch(k, run=run)
         self.watch("govit", day="2026-12-08", run=run)          # the wrong session does not count
         rec.index_set(run, "govit", next="2027-01-01")          # moving the date does not drop the duty
-        failed = self.failed(ac.run("W", idx, None, review))
-        self.assertIn("名单上的每个文件都有本次时间线（日期 = 冻结的交易日）", failed)
+        self.assertIn("名单上的每个文件都有本次时间线（日期 = 冻结的交易日）", self.failed(ac.run("W", self.idx, None, review)))
         with self.assertRaises(SystemExit):                     # no stamp before the check passes
-            rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
-        self.assertIn("2026-12-09 复核", "- 2026-12-09 复核")
+            rec.index_stamp(run)
         rec.timeline(run, "govit", "复核：查了 8-K 和价格，没有变化", DAY)
-        self.assertEqual(self.failed(ac.run("W", idx, None, review)), [])
-        answer = ("数据时间：纽约 18:40 / 新加坡 07:40\n"
-                  f"skill 核对：W {idx} {len(ac.run('W', idx, None, review))}/{len(ac.run('W', idx, None, review))} 通过")
+        self.assertEqual(self.failed(ac.run("W", self.idx, None, review)), [])
+        n = len(ac.run("W", self.idx, None, review))
+        answer = f"数据时间：纽约 18:40 / 新加坡 07:40\nskill 核对：W {self.idx} --run {run} {n}/{n} 通过"
         with mock.patch.object(ac, "datetime_today", return_value=review):
             self.assertIn("完成印记", ac.gate(answer))          # the stamp is part of finishing
-            rec.index_stamp(run, "2026-12-10 07:40（数据 2026-12-09 收盘）")
+            with self.assertRaises(SystemExit):                 # the stamp text cannot name another session
+                rec.index_stamp(run, "（数据 2026-12-10 收盘）")
+            rec.index_stamp(run)
+            self.assertIn("（数据 2026-12-09 收盘）（run_id：", self.idx.read_text(encoding="utf-8"))
             self.assertIsNone(ac.gate(answer))
         (self.j / "data" / "recall_2026-12-09_200500-2222_w.md").unlink()
-        self.assertIn("回忆包存在、未改动且覆盖名单", self.failed(ac.run("W", idx, None, review)))
+        self.assertIn("回忆包存在、未改动且覆盖名单", self.failed(ac.run("W", self.idx, None, review)))
+
+    def test_retry_inherits_the_sessions_list_and_lines_outside_the_timeline_do_not_count(self):
+        review = "2026-12-10"
+        first = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(first, DAY, review)
+        rec.index_set(first, "COO", next="2027-01-02")         # COO no longer due in the INDEX
+        for k in ("ULTA", "DOCU", "govit"):
+            self.watch(k, run=first)
+        self.assertEqual(rec.due_keys(review), ["ULTA", "DOCU", "govit"])
+        retry = self.start("20261209-201000-bbbb", ["ULTA", "DOCU", "govit"])
+        with self.assertRaises(SystemExit):                     # the session still owes COO
+            rec.index_plan(retry, DAY, review)
+        retry = self.start("20261209-201500-cccc", ["ULTA", "COO", "DOCU", "govit"])
+        self.assertIn("COO", rec.index_plan(retry, DAY, review))
+        path = self.j / "watch" / "COO.md"
+        path.write_text(WATCH.format(k="COO", d="2026-12-01"), encoding="utf-8")
+        rec.timeline(retry, "COO", "复核：没有变化", DAY)
+        text = path.read_text(encoding="utf-8")
+        line = f"- {DAY} 复核：没有变化"
+        path.write_text(text.replace(line + "\n", "").replace("## 现状\n", "## 现状\n" + line + "\n"), encoding="utf-8")
+        self.assertIn("名单上的每个文件都有本次时间线（日期 = 冻结的交易日）",
+                      self.failed(ac.run("W", self.idx, None, review, retry)))
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(self.failed(ac.run("W", self.idx, None, review, retry)), [])   # earlier run's lines count
+        rec.index_stamp(retry)
+        with self.assertRaises(SystemExit):                     # the session is complete
+            rec.index_plan(self.start("20261209-202000-dddd", ["ULTA", "COO", "DOCU", "govit"]), DAY, review)
+
+    def test_answer_closes_only_the_run_it_names(self):
+        review = "2026-12-10"
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, review)
+        for k in ("ULTA", "COO", "DOCU", "govit"):
+            self.watch(k, run=a)
+        rec.index_stamp(a)
+        other = "20261209-205000-eeee"                          # another open run (e.g. an F answer)
+        register(other)
+        n = len(ac.run("W", self.idx, None, review, a))
+        with mock.patch.object(ac, "datetime_today", return_value=review), \
+                mock.patch.object(ac.tempfile, "gettempdir", return_value=self.tmp.name):
+            code = ac.hook_main(json.dumps({"session_id": "w", "last_assistant_message":
+                                            f"数据时间：纽约 18:40 / 新加坡 07:40\nskill 核对：W {self.idx} --run {a} {n}/{n} 通过"}))
+        self.assertEqual(code, 0)
+        closed = {e["run_id"] for e in rec.events() if e["op"] == "run.close"}
+        self.assertEqual(closed, {a})
 
 
 class StopAndMemberTests(Base):
@@ -386,6 +443,15 @@ class StopAndMemberTests(Base):
                     "系统止损价：$80.00（待确认）", "止损距离 12.5%", "止损待确认，需现金 ≥ $500",
                     "系统止损价：$80；止损价：$75"):
             self.assertIsNone(ac.stop_price(bad)[0], bad)
+
+    def test_thousands_old_stops_pending_and_share_field(self):
+        from decimal import Decimal
+        self.assertEqual(ac.stop_price("系统止损价：$1,250.00")[0], Decimal("1250.00"))
+        for bad in ("系统止损价：$1,250.00；系统止损价：$1,950.00", "上次止损价：$80", "系统止损价：$80，待确认"):
+            self.assertIsNone(ac.stop_price(bad)[0], bad)
+        self.assertEqual(ac.stop_price("上次止损价：$75；系统止损价：$80")[0], Decimal("80"))
+        self.assertEqual(ac.plan_shares("计划仓位上限：1,200 股")[0], 1200)
+        self.assertIsNone(ac.plan_shares("计划仓位上限：待确认\n实际可下单股数：3 股")[0])
 
     def test_members_are_tickers_not_words(self):
         self.assertEqual(ac.member_list("政府 IT 服务：SAIC 披露源、BAH 同业及信号"), ["SAIC", "BAH"])
