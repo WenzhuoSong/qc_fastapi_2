@@ -843,6 +843,9 @@ def gate(answer: str) -> str | None:
         if fmt == "W" and not any(e.get("op") == "index.stamp" for e in rec.events(wrun or "-")):
             problems.append(f"{note}：W run {wrun or '?'} 还没有完成印记（检查通过后 analyst_record --run <id> index stamp）；"
                             "核对行写 `skill 核对：W journal/watch/INDEX.md --run <run_id> N/N 通过`")
+        elif fmt == "W" and not rec.stamp_shown():
+            problems.append(f"{note}：日志里有完成印记，INDEX 上没有（写入中断）：重跑 `analyst_record --run {wrun} index stamp`"
+                            "（按日志补回 INDEX）后再回答")
         runs |= cited
         done = sorted(cited & closed)
         if done:
@@ -872,7 +875,7 @@ def gate(answer: str) -> str | None:
 
 def hook_stat(data: dict, answer: str, outcome: str, attempt: int, reason: str) -> None:
     """One line per gated answer in journal/hook_stats.jsonl (git-ignored) for the observation period: outcome
-    (pass / reject / warn), attempt number, the cited formats and runs, the problems. Never fails the hook."""
+    (pass / reject / warn / error), attempt number, the cited formats and runs, the problems. Never fails the hook."""
     if "数据时间：" not in answer and "skill 核对" not in answer:
         return
     try:
@@ -890,6 +893,7 @@ def hook_main(stdin: str) -> int:
     """Claude Code Stop hook. Reads `last_assistant_message` (the transcript may not hold the final message yet).
     Exit 2 with the reason on stderr sends the answer back; after MAX_BLOCKS in a row the answer goes out with a
     `systemMessage` telling the user the check did not pass."""
+    data, answer, n = {}, "", 1
     try:
         data = json.loads(stdin or "{}")
         answer = data.get("last_assistant_message")
@@ -900,13 +904,13 @@ def hook_main(stdin: str) -> int:
         n = int(counter.read_text()) + 1 if counter.exists() else 1
         if reason is None:
             counter.unlink(missing_ok=True)
-            hook_stat(data, answer or "", "pass", n, "")
             close_runs(answer or "")
+            hook_stat(data, answer or "", "pass", n, "")      # after the close: a failed close is an error, not a pass
             return 0
         if n > MAX_BLOCKS:
             counter.unlink(missing_ok=True)
-            hook_stat(data, answer or "", "warn", n, reason)
             close_runs(answer or "")
+            hook_stat(data, answer or "", "warn", n, reason)
             print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查连续 {MAX_BLOCKS} 次未通过，这条回答没有通过核对，"
                                                f"不要当作完整分析：\n{reason[:800]}"}, ensure_ascii=False))
             return 0
@@ -915,6 +919,7 @@ def hook_main(stdin: str) -> int:
         print(reason, file=sys.stderr)
         return 2
     except Exception as exc:  # never lock the session because the gate itself broke
+        hook_stat(data if isinstance(data, dict) else {}, answer or "", "error", n, f"{type(exc).__name__}: {exc}")
         print(json.dumps({"systemMessage": f"⚠️ scout-analyst 检查钩子出错，这条回答未经核对：{exc}"}, ensure_ascii=False))
         return 0
 

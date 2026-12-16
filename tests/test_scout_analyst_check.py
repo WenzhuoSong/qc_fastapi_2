@@ -494,6 +494,61 @@ class WatchUpdateTests(Base):
         stats = [json.loads(x) for x in (self.j / "hook_stats.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([r["outcome"] for r in stats[-4:]], ["reject", "reject", "reject", "warn"])
 
+    def test_an_old_runs_retry_never_moves_the_stamp_back_and_state_repairs_from_the_log(self):
+        review = "2026-12-10"
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, review)
+        for k in ("ULTA", "COO", "DOCU", "govit"):
+            self.watch(k, run=a)
+        self.assertEqual(rec.stamp_state(DAY), "run")
+        rec.index_stamp(a)
+        self.assertEqual(rec.stamp_state(DAY), "skip")
+        with mock.patch.object(rec, "now", return_value=datetime.fromisoformat("2026-12-11T07:40:00+08:00")):
+            c = self.start("20261210-200000-cccc", ["ULTA", "COO", "DOCU", "govit"])
+            rec.index_plan(c, "2026-12-10", "2026-12-11")
+            for k in ("ULTA", "COO", "DOCU", "govit"):
+                self.watch(k, day="2026-12-10", run=c)
+            with mock.patch.object(rec, "write_atomic", side_effect=OSError("disk")), self.assertRaises(OSError):
+                rec.index_stamp(c)                               # logged, INDEX write cut off
+            self.assertFalse(rec.stamp_shown())
+            self.assertEqual(rec.stamp_state("2026-12-10"), "repaired")
+            self.assertIn(c, self.idx.read_text(encoding="utf-8"))
+            self.assertEqual(rec.stamp_state("2026-12-10"), "skip")
+        before = self.idx.read_bytes()
+        rec.index_stamp(a)                                       # old run's retry: the later stamp stays
+        self.assertEqual(self.idx.read_bytes(), before)
+        self.idx.write_text(self.INDEX + "\n最近一次更新：手写（数据 2026-12-11 收盘）\n", encoding="utf-8")
+        self.assertEqual(rec.stamp_state("2026-12-11"), "run")   # an INDEX stamp without a log entry is not done
+
+    def test_hook_refuses_while_the_index_lacks_the_logged_stamp_and_counts_a_failed_close_as_error(self):
+        review = "2026-12-10"
+        a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])
+        rec.index_plan(a, DAY, review)
+        for k in ("ULTA", "COO", "DOCU", "govit"):
+            self.watch(k, run=a)
+        with mock.patch.object(rec, "write_atomic", side_effect=OSError("disk")), self.assertRaises(OSError):
+            rec.index_stamp(a)
+        n = len(ac.run("W", self.idx, None, review, a))
+        answer = f"数据时间：纽约 18:40 / 新加坡 07:40\nskill 核对：W {self.idx} --run {a} {n}/{n} 通过"
+        save = rec.log_event
+
+        def crash(run, op, **kw):
+            if op == "run.close":
+                raise OSError("disk")
+            return save(run, op, **kw)
+        with mock.patch.object(ac, "datetime_today", return_value=review), \
+                mock.patch.object(ac.tempfile, "gettempdir", return_value=self.tmp.name), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("INDEX 上没有", ac.gate(answer))
+            self.assertEqual(ac.hook_main(json.dumps({"session_id": "h", "last_assistant_message": answer})), 2)
+            rec.index_stamp(a)                                   # same run: repaired from the log
+            self.assertIsNone(ac.gate(answer))
+            with mock.patch.object(rec, "log_event", side_effect=crash):
+                self.assertEqual(ac.hook_main(json.dumps({"session_id": "h", "last_assistant_message": answer})), 0)
+        self.assertFalse(any(e["op"] == "run.close" for e in rec.events()))
+        stats = [json.loads(x) for x in (self.j / "hook_stats.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(r["attempt"], r["outcome"]) for r in stats], [(1, "reject"), (2, "error")])
+
     def test_answer_closes_only_the_run_it_names(self):
         review = "2026-12-10"
         a = self.start("20261209-200000-aaaa", ["ULTA", "COO", "DOCU", "govit"])

@@ -68,10 +68,13 @@ timeline line from that run dated the frozen session and present in the file; th
 closes that run only and wants its completion stamp. A W gate line without `--run` is refused and nothing is
 checked or closed for it (a run id elsewhere in the answer is never a binding). A session is stamped once: a second run of the same session, a run whose list lacks files
 a later run of the session froze, and a run of an older session after a newer one was stamped are all refused (the
-same run again only repairs the INDEX line from the log). Once a session is stamped, its runs write nothing more
+same run again only repairs the INDEX line from the log, always to the log's latest session, so an older run's
+retry never moves the stamp back; `index state --session <NY>`, no run, prints run / repaired / skip and does that
+repair; the hook refuses a W answer while the INDEX lacks the log's latest stamp). Once a session is stamped, its runs write nothing more
 (stamped or superseded). The stamp and timeline lines are logged before the file is written, so a failed log changes
-nothing and the log stays the record. Every gated answer adds a line to `journal/hook_stats.jsonl` (outcome, attempt,
-gate lines, problems) for the observation period. The latest closed session honours 13:00 half days. Memory, run and data-time items are marked not excusable. Exit 1 when
+nothing and the log stays the record. Every gated answer adds a line to `journal/hook_stats.jsonl` (outcome pass /
+reject / warn / error, written after the run is closed, so a failed close counts as error; attempt, gate lines,
+problems) for the observation period. The latest closed session honours 13:00 half days. Memory, run and data-time items are marked not excusable. Exit 1 when
 anything is missing. `--hook` is the Stop hook (reads `last_assistant_message`; each `skill 核对` line alone on its
 line and matching the real N/N; the answer needs its data-time line; one run per answer, not already closed;
 every stock of a cited recall run needs its own line (F / G); on release (or the warning after three blocks) the

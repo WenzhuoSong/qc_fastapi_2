@@ -299,8 +299,10 @@ looks small:
    list belongs to the New York session: a rerun after an interruption inherits what the earlier run owed. The gate
    line names the run (`skill 核对：W journal/watch/INDEX.md --run <id> N/N 通过`); the hook checks and closes only it
    (a W line without the run is refused). A session is completed once; an older or smaller list cannot stamp it,
-   and once stamped no run of that session writes anything more. Every W
-   item is not excusable.
+   and once stamped no run of that session writes anything more. The log is the record of completion: start with
+   `analyst_record index state --session <NY>` (run / repaired / skip; it writes the log's latest stamp back into
+   the INDEX when a write was cut off), an old run's retry never puts its older stamp back, and the hook refuses a
+   W answer while the INDEX lacks the log's latest stamp. Every W item is not excusable.
 
 The check is structural (are the steps there, is every open hypothesis / falsifier reviewed with a state and
 evidence, are the records written), not a judgement of the analysis. When the user asks "哪些步骤没做", rerun it and

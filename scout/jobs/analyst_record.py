@@ -423,11 +423,10 @@ def index_stamp(run: str, text: str | None = None) -> str:
     from scout.jobs import analyst_check as ac
     idx = JOURNAL / "watch" / "INDEX.md"
     with locked():
-        mine = [e for e in events(run) if e.get("op") == "index.stamp"]
-        if mine:        # a retry: the log says done; make sure the INDEX shows it (a write may have failed after it)
-            body = idx.read_text(encoding="utf-8")
-            if mine[-1]["text"] not in body:
-                write_atomic(idx, stamp_body(body, mine[-1]["text"]))
+        if any(e.get("op") == "index.stamp" for e in events(run)):
+            # a retry: the log says done; make the INDEX show the latest completion in the log (a write may have
+            # failed after the log; an older run's retry never puts its own, older stamp back)
+            repair_stamp()
             return str(idx)
         require_run(run)
         plans = [e for e in events(run) if e.get("op") == "watch.plan"]
@@ -463,6 +462,38 @@ def index_stamp(run: str, text: str | None = None) -> str:
         log_event(run, "index.stamp", session=plan["session"], review=plan["review"], text=line)
         write_atomic(idx, body)
     return str(idx)
+
+
+def latest_stamp() -> dict | None:
+    """The log's completion of the latest session (the log, not the INDEX, is the record of completion)."""
+    stamps = [e for e in events() if e.get("op") == "index.stamp"]
+    return max(reversed(stamps), key=lambda e: e.get("session", "")) if stamps else None
+
+
+def stamp_shown() -> bool:
+    """True when the INDEX shows the log's latest completion stamp (or nothing was ever stamped)."""
+    last = latest_stamp()
+    return not last or last["text"] in (JOURNAL / "watch" / "INDEX.md").read_text(encoding="utf-8")
+
+
+def repair_stamp() -> bool:
+    """Write the log's latest completion stamp into the INDEX when it is missing there. Call with the lock held."""
+    if stamp_shown():
+        return False
+    idx = JOURNAL / "watch" / "INDEX.md"
+    write_atomic(idx, stamp_body(idx.read_text(encoding="utf-8"), latest_stamp()["text"]))
+    return True
+
+
+def stamp_state(session: str) -> str:
+    """What the watch update should do for a New York session: 'run' when the log has no completion for it (an INDEX
+    stamp without a log entry does not count); 'repaired' when the log has it and the INDEX did not show the latest
+    completion (now written); 'skip' when both agree."""
+    date.fromisoformat(session)
+    with locked():
+        if not any(e.get("op") == "index.stamp" and e.get("session") == session for e in events()):
+            return "run"
+        return "repaired" if repair_stamp() else "skip"
 
 
 def stamp_body(body: str, line: str) -> str:
@@ -611,7 +642,8 @@ def main(argv: list[str] | None = None) -> int:
         wn.add_argument(f"--{a}", default="")
     ix = sub.add_parser("index")
     ix.add_argument("key", help="ticker / theme key; 'stamp' for the completion stamp (written by the tool); "
-                                "'plan' with --session --review to freeze the watch update's list")
+                                "'plan' with --session --review to freeze the watch update's list; "
+                                "'state' with --session (no run): run | repaired | skip")
     for a in ("direction", "status", "plan", "next", "text", "session", "review"):
         ix.add_argument(f"--{a}", default="")
     du = sub.add_parser("due", help="read-only: the watch files due on a review date")
@@ -642,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
                         getattr(a, "next"), a.members)
     elif a.what == "due":
         out = " ".join(due_keys(a.review))
+    elif a.what == "index" and a.key == "state":
+        out = stamp_state(a.session)
     elif a.what == "index" and a.key == "plan":
         out = " ".join(index_plan(r, a.session, a.review))
     elif a.what == "index":
