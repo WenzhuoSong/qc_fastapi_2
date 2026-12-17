@@ -156,12 +156,32 @@ def expectations(yf, ticker: str) -> dict:
 
 # --- 4. scenarios -------------------------------------------------------------------------------------------------
 
-def scenario_value(rev0: float, g: float, margin: float, exit_pe: float, r: float, shares: float) -> float:
+DIVIDENDS = ["PaymentsOfDividendsCommonStock", "PaymentsOfDividends"]
+
+
+def scenario_value(rev0: float, g: float, margin: float, exit_pe: float, r: float, shares: float,
+                   payout: float = 0.0) -> float:
+    """Per share today: the cash returned in years 1..5 (net income × payout, dividends and buybacks) plus the exit
+    value at year 5, both discounted at r. Leaving out the interim cash understates companies that return most of
+    their earnings (2026-12-18, DE)."""
+    interim = sum(rev0 * (1 + g) ** t * margin * payout / (1 + r) ** t for t in range(1, YEARS + 1))
     ni5 = rev0 * (1 + g) ** YEARS * margin
-    return ni5 * exit_pe / (1 + r) ** YEARS / shares
+    return (interim + ni5 * exit_pe / (1 + r) ** YEARS) / shares
 
 
-def scenarios(rev0, shares, cagr5, margins, pes, override: dict | None) -> dict:
+def payout_ratio(flows: dict, dividends: list[dict], years: int = 3) -> float | None:
+    """(buybacks + common dividends) / net income over the last `years` fiscal years, as filed; clipped to 0..1."""
+    ni = {e["end"]: e["val"] for e in ie.annuals(flows["net_income"])}
+    bb = {e["end"]: e["val"] for e in ie.annuals(flows["buybacks"])}
+    dv = {e["end"]: e["val"] for e in ie.annuals(dividends)}
+    ends = sorted(ni)[-years:]
+    total_ni = sum(ni[e] for e in ends)
+    if not ends or total_ni <= 0:
+        return None
+    return max(0.0, min(1.0, sum(bb.get(e, 0) + dv.get(e, 0) for e in ends) / total_ni))
+
+
+def scenarios(rev0, shares, cagr5, margins, pes, override: dict | None, payout: float | None = None) -> dict:
     """Defaults from the company's recent record: growth = 5-year revenue CAGR (halved / as is / × 1.5); margin =
     last 5 fiscal years' min / median / max; exit P/E = last 10 fiscal years' 25th / 50th / 75th percentile."""
     base_g = cagr5 if cagr5 is not None else 0.0
@@ -172,6 +192,8 @@ def scenarios(rev0, shares, cagr5, margins, pes, override: dict | None) -> dict:
         "bull": {"growth": base_g * 1.5 if base_g > 0 else base_g + 0.03, "margin": quantile(m5, 1),
                  "exit_pe": quantile(p10, 0.75)},
     }
+    for v in default.values():
+        v["payout"] = payout or 0.0
     spec = {k: {**v, **(override or {}).get(k, {})} for k, v in default.items()}
     out = {"inputs": spec, "source": "自定义（见笔记理由）" if override else
            "默认：公司近年记录（增速 = 5 年收入 CAGR ×0.5 / ×1 / ×1.5；净利率 = 近 5 年最低 / 中位 / 最高；"
@@ -180,14 +202,14 @@ def scenarios(rev0, shares, cagr5, margins, pes, override: dict | None) -> dict:
         if None in (v["growth"], v["margin"], v["exit_pe"]) or not shares or not rev0:
             out[k] = None
             continue
-        out[k] = {f"r{int(r * 100)}": scenario_value(rev0, v["growth"], v["margin"], v["exit_pe"], r, shares)
+        out[k] = {f"r{int(r * 100)}": scenario_value(rev0, v["growth"], v["margin"], v["exit_pe"], r, shares, v["payout"])
                   for r in RATES}
     b = spec["base"]
     if None not in (b["growth"], b["margin"], b["exit_pe"]) and shares and rev0:
         ms = sorted({round(x, 4) for x in (spec["bear"]["margin"], b["margin"], spec["bull"]["margin"]) if x})
         ps = sorted({round(x, 1) for x in (spec["bear"]["exit_pe"], b["exit_pe"], spec["bull"]["exit_pe"]) if x})
         out["grid"] = {"growth": b["growth"], "r": 0.09, "margins": ms, "exit_pes": ps,
-                       "values": [[scenario_value(rev0, b["growth"], m, p, 0.09, shares) for p in ps] for m in ms]}
+                       "values": [[scenario_value(rev0, b["growth"], m, p, 0.09, shares, b["payout"]) for p in ps] for m in ms]}
     return out
 
 
@@ -292,15 +314,16 @@ def render(p: dict) -> str:
           f"- 口径差：一致预期 EPS ÷ GAAP TTM EPS（{num(c['gaap_ttm_eps'], 2)}）= {num(c['adjusted_gap'], 2)} 倍"
           + ("。⚠️ 差距大：一致预期多半是调整后（non-GAAP）口径，历史 P/E 是 GAAP 口径，两者不能直接相乘比较；"
              "要么在笔记里解释调整项（股权激励、重组、摊销等）是否真实可持续，要么只用同口径" if (c['adjusted_gap'] or 0) > 1.5 else "")]
-    L += ["", f"## 4. 情景（{s['source']}；{YEARS} 年后按退出 P/E 估值，折现到今天；不是目标价）",
-          "| 情景 | 5 年收入年增 | 净利率 | 退出 P/E | 价值 r 8% | r 9% | r 10% | 相对现价（r 9%） |",
-          "|---|---|---|---|---|---|---|---|"]
+    L += ["", f"## 4. 情景（{s['source']}；期间 {YEARS} 年返还给股东的现金 + {YEARS} 年后按退出 P/E 的价值，都折现到今天；"
+              "不是目标价）", s.get("payout_source", ""),
+          "| 情景 | 5 年收入年增 | 净利率 | 退出 P/E | 返还比例 | 价值 r 8% | r 9% | r 10% | 相对现价（r 9%） |",
+          "|---|---|---|---|---|---|---|---|---|"]
     for k, name in (("bear", "悲观"), ("base", "基准"), ("bull", "乐观")):
         i, v = s["inputs"][k], s.get(k)
         if not v:
             L.append(f"| {name} | 输入不全 |")
             continue
-        L.append(f"| {name} | {pct(i['growth'])} | {pct(i['margin'])} | {num(i['exit_pe'])} | {num(v['r8'])} | "
+        L.append(f"| {name} | {pct(i['growth'])} | {pct(i['margin'])} | {num(i['exit_pe'])} | {pct(i.get('payout'), 0)} | {num(v['r8'])} | "
                  f"{num(v['r9'])} | {num(v['r10'])} | {pct(v['r9'] / p['price'] - 1)} |")
     if s.get("grid"):
         g = s["grid"]
@@ -369,8 +392,11 @@ def main(argv: list[str] | None = None) -> int:
             "ni_cagr10": ie.cagr(ann_ni, 10),
             "margin_range": [quantile(history["margins"], q) for q in (0, 0.5, 1)] if history["margins"] else [None] * 3}
     pes = [x["pe"] for x in history["points"] if x["pe"]]
+    payout = payout_ratio(flows, ie.entries(facts, DIVIDENDS)[1])
     sc = scenarios(ttm_rev, shares_now, long["rev_cagr5"], history["margins"], pes,
-                   json.loads(a.scenario) if a.scenario else None)
+                   json.loads(a.scenario) if a.scenario else None, payout)
+    sc["payout_source"] = (f"期间返还比例 {payout:.0%}（近 3 个财年回购 + 普通股分红 ÷ 净利润，SEC XBRL；"
+                           "可在 --scenario 里按情景改 payout）" if payout is not None else "期间返还比例：数据缺失，按 0 计")
     exp = expectations(yf, t)
     fwd = next((r.get("avg") for r in (exp.get("earnings_estimate") or []) if isinstance(r, dict)
                 and r.get("period") == "+1y"), None) if isinstance(exp.get("earnings_estimate"), list) else None

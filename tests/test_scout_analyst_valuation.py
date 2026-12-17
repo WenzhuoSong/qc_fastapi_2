@@ -26,6 +26,7 @@ class ValuationHelperTests(unittest.TestCase):
 
     def test_scenario_value_and_defaults_from_the_record(self):
         self.assertAlmostEqual(v.scenario_value(100, 0.0, 0.1, 10, 0.0, 10), 10.0)
+        self.assertAlmostEqual(v.scenario_value(100, 0.0, 0.1, 10, 0.0, 10, payout=1.0), 15.0)   # + 5 years × 1
         out = v.scenarios(100.0, 10.0, 0.10, [0.05, 0.06, 0.07, 0.08, 0.09], [10, 12, 14, 16, 18], None)
         self.assertEqual(out["inputs"]["bear"]["growth"], 0.05)
         self.assertEqual(out["inputs"]["base"]["margin"], 0.07)
@@ -71,6 +72,18 @@ class OwnHistoryTests(unittest.TestCase):
         h = v.own_history(facts, closes, pd.Series(dtype=float), 10.0, 10.0, 100.0, 10.0)
         self.assertEqual([p["fiscal_end"] for p in h["points"]], ["2014-10-31", "2015-11-01", "2017-10-29"])
         self.assertAlmostEqual(h["pe_now"], 10.0)
+
+
+class PayoutTests(unittest.TestCase):
+    def test_buybacks_and_dividends_over_net_income_last_three_years(self):
+        def rows(vals):
+            return [fact(f"{y}-12-31", x, f"{y + 1}-02-01", f"{y}-01-01") for y, x in vals]
+        flows = {"net_income": rows([(2021, 50), (2022, 100), (2023, 100), (2024, 100)]),
+                 "buybacks": rows([(2022, 40), (2023, 40), (2024, 40)])}
+        self.assertAlmostEqual(v.payout_ratio(flows, rows([(2023, 20), (2024, 20)])), (120 + 40) / 300)
+        flows["buybacks"] = rows([(2022, 400), (2023, 400), (2024, 400)])
+        self.assertEqual(v.payout_ratio(flows, []), 1.0)
+        self.assertIsNone(v.payout_ratio({"net_income": rows([(2024, -5)]), "buybacks": []}, []))
 
 
 class EntriesMergeTests(unittest.TestCase):
