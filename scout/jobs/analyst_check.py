@@ -264,6 +264,12 @@ def check_e(text: str, day: str, run: str = "") -> list[Item]:
     out.append(Item("范围：价格隐含增速筛选作为一条路径", any(k in scope for k in VALUATION_PATH),
                     "没有用 implied_screen（或写明为什么不用）"))
     out.append(Item("范围：每日候选一行", "每日候选" in scope, "缺每日候选（只当背景）一行"))
+    # user's request 2026-12-17: discovery is not only events; the valuation (or industry) angle is read top-down
+    # as a discovery path, saying how many of its top rows were looked at, not only used to check event names
+    out.append(Item("范围：非事件角度（估值 / 行业）作为发现路径，写明看了前几名",
+                    any("｜" in ln and re.search(r"新线索\s*\d+", ln) and re.search(r"前\s*\d+", ln)
+                        and any(k in ln for k in (*VALUATION_PATH, "估值", "行业")) for ln in outside),
+                    "要有一行「外部：估值筛选 / 行业 … 前 N 名 ｜ 时段 ｜ 新线索 N 条」（discovery.md §1）"))
 
     head, rows = table_rows(block(text, "候选表", SECTIONS["E"]))
     missing_cols = [c for c in E_TABLE_COLUMNS if c not in head]

@@ -49,7 +49,7 @@ E_NOTE = f"""# 盘中 2026-12-09
 **范围**
 - Scout：信号看板、财报反应筛选。
 - 外部：EDGAR 8-K ｜ 12-08 16:52 至 12-09 09:17 ｜ 新线索 1 条
-- 外部：implied_screen ｜ 12-09 ｜ 新线索 1 条
+- 外部：implied_screen 前 30 名 ｜ 12-09 ｜ 新线索 1 条
 - 每日候选（只当背景）：SAIC。
 
 **候选表**
@@ -185,7 +185,7 @@ class AnalystCheckTests(Base):
         self.assertEqual(self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")), [])
 
     def test_e_without_valuation_path_fails(self):
-        note = E_NOTE.replace("- 外部：implied_screen ｜ 12-09 ｜ 新线索 1 条\n", "")
+        note = E_NOTE.replace("- 外部：implied_screen 前 30 名 ｜ 12-09 ｜ 新线索 1 条\n", "")
         self.assertIn("范围：价格隐含增速筛选作为一条路径", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
 
     def test_deep_candidate_without_3a_fails(self):
@@ -279,6 +279,14 @@ class AnalystCheckTests(Base):
         self.assertEqual(self.failed(self.run_check("B", FULL_B + "\n" + line, "2026-12-09-intraday.md")), [])
         pending = FULL_B.replace("无挂单。", "挂单状态待确认。")
         self.assertTrue(self.failed(self.run_check("B", pending + "\n" + line, "2026-12-09-intraday.md")))
+
+
+class NonEventAngleTests(Base):
+    def test_e_needs_a_top_down_valuation_or_industry_path(self):
+        name = "范围：非事件角度（估值 / 行业）作为发现路径，写明看了前几名"
+        self.assertNotIn(name, self.failed(self.run_check("E", E_NOTE, "2026-12-09-intraday.md")))
+        only_check = E_NOTE.replace("implied_screen 前 30 名", "implied_screen（只核对事件股）")
+        self.assertIn(name, self.failed(self.run_check("E", only_check, "2026-12-09-intraday.md")))
 
 
 class QualityCheckTests(Base):
