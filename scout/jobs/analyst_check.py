@@ -25,6 +25,7 @@ blocks the answer).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import json
 import re
@@ -658,6 +659,64 @@ def plan_index() -> str:
     return idx.read_text(encoding="utf-8") if idx.exists() else ""
 
 
+REVIEW_ITEMS = ("估值三角", "期限一致", "时点证据", "最强反方", "口径一致")
+REVIEW_LABEL = "专业复核"
+
+
+def quality_key(fmt: str, note: Path, text: str) -> str:
+    """The stock whose verdict needs a valuation pack: F / G the note's stock; E the 先查 lead (a theme: none)."""
+    if fmt in "FG":
+        keys = note_keys(fmt, note, text)
+        return keys[0] if keys and not keys[0].startswith("theme-") else ""
+    m = re.search(r"先查\s*([A-Z][A-Z0-9.\-]{0,9})(?=[\s：:（(，,]|$)", block(text, "最值得先查的一项", SECTIONS["E"]))
+    return m.group(1) if m else ""
+
+
+def check_quality(fmt: str, note: Path, text: str, run: str) -> list[Item]:
+    """Analysis quality (user's decision 2026-12-18): a stock verdict (F, G's 机会本身, E's 先查 lead) rests on a
+    valuation pack made by `scout.jobs.valuation --run <run>` in this run and cited by path; F states its horizon
+    type and covers the three valuation angles; G / E give 估值 and 时点 lines; every F / G / E note ends with a
+    专业复核 list (the five professional checks, each ✅ or ⚠️ with a reason). Structural: the content of the
+    valuation is the analyst's, its numbers are the tool's."""
+    out = []
+    key = quality_key(fmt, note, text)
+    if fmt == "E" and not key:
+        return out                          # no stock lead (候选表：无, or a theme): nothing to value
+    if key:
+        packs = [e for e in rec.events(run or "-") if e.get("op") == "valuation" and e.get("ticker") == key]
+        cited = [e for e in packs if Path(e.get("path", "")).name in text]
+        ok, why = False, f"本次 run 没有 {key} 的估值包：.venv/bin/python -m scout.jobs.valuation {key} --peers A,B,C --run {run or '<run_id>'}"
+        if packs and not cited:
+            why = f"笔记没有引用本次的估值包（{Path(packs[-1]['path']).name}）"
+        for e in cited:
+            path = JOURNAL / "data" / Path(e["path"]).name
+            if not path.exists():
+                why = f"估值包不存在：{path}"
+            elif hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()[:16] != e.get("sha256"):
+                why = f"估值包被改过：{path.name}"
+            else:
+                ok = True
+        out.append(Item(f"估值：{key} 的估值包由本次 run 生成并被引用", ok, why))
+    if fmt == "F":
+        val = block(text, "估值与市场预期", SECTIONS["F"])
+        miss = [a for a in ("历史区间", "同行", "情景") if a not in val]
+        out.append(Item("估值三角：历史区间、同行、情景", not miss, f"「估值与市场预期」缺：{'、'.join(miss)}"))
+        horizon = block(text, "判断与观察期限", SECTIONS["F"])
+        out.append(Item("期限类型（长期 / 事件）", bool(re.search(r"期限类型[：:]\s*(长期|事件)", horizon)),
+                        "「判断与观察期限」写「期限类型：长期（1–3 年）」或「期限类型：事件（≤ 60 个交易日）」"))
+    elif key:
+        part = block(text, "机会本身", SECTIONS["G"]) if fmt == "G" else block(text, "最值得先查的一项", SECTIONS["E"])
+        miss = [a for a in ("估值：", "时点：") if a not in part]
+        where = "机会本身" if fmt == "G" else "最值得先查的一项"
+        out.append(Item("估值与时点两行", not miss, f"「{where}」缺：{'、'.join(miss)}（各一行，数字来自估值包）"))
+    rv = block(text, REVIEW_LABEL, [REVIEW_LABEL, "来源", "记忆复核"])
+    lines = rv.splitlines()
+    miss = [x for x in REVIEW_ITEMS if not any(x in ln and re.search(r"✅|⚠️", ln) for ln in lines)]
+    out.append(Item("专业复核：五项逐条标记", bool(rv) and not miss,
+                    f"缺「{REVIEW_LABEL}」或其中的：{'、'.join(miss) or '全部'}（每项一行，✅ 或 ⚠️ 加理由）"))
+    return out
+
+
 EXTRA = {"E": check_e, "F": lambda t, d, r="": check_f(t, d), "G": lambda t, d, r="": check_g(t, d),
          "C": check_c, "B": check_b}
 NO_CHANGE = re.compile(r"规则状态与上次（纽约 (\d{1,2}:\d{2})）相同")
@@ -702,6 +761,8 @@ def run(fmt: str, note: Path, start: str | None, day: str | None, run_id: str | 
     if fmt != "B":
         mem, run_id = memory(fmt, note, text, day)
     items += EXTRA.get(fmt, lambda t, d, r="": [])(text, day, run_id)
+    if fmt in "EFG":
+        items += check_quality(fmt, note, text, run_id)
     if fmt != "B":
         items += mem
     items.append(Item("来源", bool(re.search(r"^\s*(?:[-*]\s*)?(?:#+\s*)?(?:\*\*)?来源|https?://", text, re.M)),

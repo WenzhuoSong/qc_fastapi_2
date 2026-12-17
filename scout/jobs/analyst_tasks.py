@@ -1,0 +1,127 @@
+"""Did the scheduled analyst tasks produce what they owe? (user's decision 2026-12-18: a missed run must be seen,
+not discovered by chance — the 12-17 pre-open run fired late while the Mac slept and exited without a note.)
+
+    .venv/bin/python -m scout.jobs.analyst_tasks [--days 10]
+
+Read-only. For each New York trading day in the window, the outputs each task owes (journal files and sections,
+the watch update's completion stamp in the log), plus the weekly and holdings reviews on their weekends, and the
+Stop hook's outcomes (journal/hook_stats.jsonl). Missing = the file or section is not there; it does not judge
+quality. The close review (C) starts its 下个交易日待办 with the misses of the last 5 days; the weekly review (H)
+reports the week's completion rate.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+from datetime import date, timedelta
+from pathlib import Path
+
+from scout.market_calendar import is_us_equity_trading_day
+
+JOURNAL = Path("journal")
+# all seven scheduled tasks exist from here on (W's log stamp, E and the weekend reviews started later than C);
+# earlier days are history, not misses
+TRACKED_FROM = {"sessions": date(2026, 12, 16), "weekends": date(2026, 12, 19)}
+
+
+def _has(path: Path, pattern: str | None = None) -> bool:
+    if not path.exists():
+        return False
+    return True if pattern is None else bool(re.search(pattern, path.read_text(encoding="utf-8"), re.M))
+
+
+def stamped_sessions() -> set[str]:
+    log = JOURNAL / "record_log.jsonl"
+    out = set()
+    for ln in (log.read_text(encoding="utf-8").splitlines() if log.exists() else []):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if e.get("op") == "index.stamp" and e.get("session"):
+            out.add(e["session"])
+    return out
+
+
+def day_status(d: date, stamps: set[str]) -> dict[str, bool]:
+    """What the tasks owe for New York trading day `d` (files are named by the New York session date)."""
+    s = d.isoformat()
+    intraday = JOURNAL / f"{s}-intraday.md"
+    return {
+        "A 盘前": _has(JOURNAL / f"{s}-preopen.md"),
+        "B 盘中": _has(intraday, r"^## \d{1,2}:\d{2}（纽约）(B )?盘中"),
+        "C 盘后": _has(JOURNAL / f"{s}.md"),
+        "W 观察更新": s in stamps,
+        "E 机会": _has(intraday, r"^## \d{1,2}:\d{2}（纽约）E "),
+    }
+
+
+def weekend_status(sat: date) -> dict[str, bool]:
+    """H on Saturday (Singapore), F holdings review on Sunday: named by their own date."""
+    sun = sat + timedelta(days=1)
+    return {"H 周复盘": _has(JOURNAL / f"{sat.isoformat()}-weekly.md"),
+            "F 持仓复核": any(JOURNAL.glob(f"{sun.isoformat()}-*.md"))}
+
+
+def hook_summary(since: date) -> dict:
+    path = JOURNAL / "hook_stats.jsonl"
+    rows = []
+    for ln in (path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if e.get("ts", "")[:10] >= since.isoformat():
+            rows.append(e)
+    final = [e for e in rows if e.get("outcome") in ("pass", "warn", "error")]
+    first = [e for e in final if e.get("attempt") == 1 and e.get("outcome") == "pass"]
+    return {"answers": len(final), "first_pass": len(first), "outcomes": dict(Counter(e.get("outcome") for e in rows)),
+            "rejections": [p for e in rows if e.get("outcome") == "reject" for p in e.get("problems", [])[:2]][-8:]}
+
+
+def report(today: date, days: int) -> tuple[str, list[str]]:
+    stamps = stamped_sessions()
+    trading = [today - timedelta(days=i) for i in range(1, days * 2 + 1)]
+    trading = [d for d in trading if is_us_equity_trading_day(d) and d >= TRACKED_FROM["sessions"]][:days]
+    lines = ["| 交易日（纽约） | " + " | ".join(day_status(today, stamps)) + " |",
+             "|---" * 6 + "|"]
+    missed = []
+    for d in sorted(trading):
+        st = day_status(d, stamps)
+        lines.append(f"| {d} | " + " | ".join("✅" if v else "❌" for v in st.values()) + " |")
+        missed += [f"{d} {k}" for k, v in st.items() if not v]
+    sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if d + timedelta(days=(5 - d.weekday()) % 7) < today
+                   and d + timedelta(days=(5 - d.weekday()) % 7) >= TRACKED_FROM["weekends"]})
+    for sat in sats:
+        for k, v in weekend_status(sat).items():
+            lines.append(f"- {sat} 周末 {k}：{'✅' if v else '❌'}")
+            if not v:
+                missed.append(f"{sat} {k}")
+    owed = len(trading) * 5 + len(sats) * 2
+    lines.append(f"\n完成 {owed - len(missed)} / {owed}（只看文件和印记是否存在，不判断质量）。")
+    h = hook_summary(min(trading) if trading else today)
+    lines.append(f"检查钩子（同一时段）：最终回答 {h['answers']} 条，第一次就通过 {h['first_pass']} 条；结果计数 {h['outcomes']}")
+    if h["rejections"]:
+        lines.append("最近的退回原因：" + "；".join(r[:60] for r in h["rejections"]))
+    return "\n".join(lines), missed
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--days", type=int, default=10, help="New York trading days to look back (default 10)")
+    ap.add_argument("--today", help="YYYY-MM-DD (New York; default today)")
+    a = ap.parse_args(argv)
+    from zoneinfo import ZoneInfo
+    from datetime import datetime
+    today = date.fromisoformat(a.today) if a.today else datetime.now(ZoneInfo("America/New_York")).date()
+    text, missed = report(today, a.days)
+    print(text)
+    print("漏掉：" + ("、".join(missed) if missed else "无"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

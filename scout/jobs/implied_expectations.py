@@ -70,24 +70,29 @@ def d(s: str) -> date:
 
 
 def entries(facts: dict, names: list[str], unit_hint: str = "USD") -> tuple[str | None, list[dict]]:
-    """First concept that has data; one row per (start, end), the latest filing."""
+    """One row per (start, end), the latest filing, from the concepts in priority order: a period missing in the
+    first concept is filled from the next (companies switch tags, e.g. Revenues -> RevenueFromContract... after
+    2018, so the first tag alone can stop years ago). The name returned lists every concept that contributed."""
+    merged: dict = {}
+    used = []
     for name in names:
         node = facts["facts"].get("us-gaap", {}).get(name)
-        if not node:
-            continue
-        units = node["units"]
-        if unit_hint not in units:
+        if not node or unit_hint not in node["units"]:
             continue
         best: dict = {}
-        for e in units[unit_hint]:
+        for e in node["units"][unit_hint]:
             if e.get("form") not in ("10-K", "10-Q", "10-K/A", "10-Q/A"):
                 continue
             key = (e.get("start"), e["end"])
             if key not in best or e["filed"] > best[key]["filed"]:
                 best[key] = e
-        if best:
-            return name, sorted(best.values(), key=lambda e: e["end"])
-    return None, []
+        new = {k: v for k, v in best.items() if k not in merged}
+        if new:
+            merged.update(new)
+            used.append(name)
+    if not merged:
+        return None, []
+    return "+".join(used), sorted(merged.values(), key=lambda e: e["end"])
 
 
 def dur(e: dict) -> int:

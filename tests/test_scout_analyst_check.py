@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import io
 import json
@@ -22,6 +23,19 @@ REVIEW = """**记忆复核**
 | H-NDAQ-1 | 进展 | 收 116.16，高于买入区 1.6%（Scout 12-08） | 假设不变，等回到买入区 |
 | F007 | 未到期 | 本次没有新证据：查了 EDGAR 12-08 起无新文件 | 保留至 12-12 |
 """
+
+PRO = """**专业复核**
+- 估值三角 ✅ 历史区间、同行、情景都看了
+- 期限一致 ✅ 事件期限，证据也是事件期限
+- 时点证据 ✅ 引用了估值包第 5 部分
+- 最强反方 ✅ 写在最大反方证据
+- 口径一致 ⚠️ 一致预期是调整后口径，已说明
+"""
+
+
+def vpack(t: str) -> str:
+    return f"journal/data/valuation_{t}_test.md"
+
 
 E_NOTE = f"""# 盘中 2026-12-09
 
@@ -55,7 +69,10 @@ E_NOTE = f"""# 盘中 2026-12-09
 
 **最值得先查的一项**
 先查 CHWY：已做。市场看法：… 额外依据：有。什么结果会削弱它：Q4 < 35.2 亿。
+估值：P/E 分位 40%（{vpack("CHWY")}）。
+时点：两日 +26%（4σ）。
 
+{PRO}
 来源：https://www.sec.gov/
 """
 
@@ -71,11 +88,12 @@ F_NOTE = f"""# ULTA
 |---|---|---|---|
 | H-ULTA-1 | 进展 | 12-14 收 631.53，相对 XRT −4.0% | 未到 −10% 阈值，假设保留 |
 
-**判断与观察期限**：保留；观察至 2027-01-05。
+**判断与观察期限**：保留；期限类型：事件；观察至 2027-01-05。
 **关键驱动**：商业模式：零售。盈利质量：OCF/NI 1.2。价格隐含：+4%/年。
-**估值与市场预期**：价格隐含预期 +4%。
+**估值与市场预期**：价格隐含预期 +4%；历史区间分位 60%；同行中位 18 倍；情景 500–750（{vpack("ULTA")}）。
 **最大反方证据**：客流放缓。
 **什么会改变判断**：2027-03 财报同店 < 3%。
+{PRO}
 来源：EDGAR
 """
 
@@ -114,6 +132,16 @@ class Base(unittest.TestCase):
         self.pack({"CHWY": "", "NDAQ": "H-NDAQ-1 F007", "ULTA": "", "market": "F007"})
         rec.shadow_add(RUN, {"ticker": "CHWY", "depth": "深评", "verdict": "保留"})
         rec.shadow_add(RUN, {"ticker": "NDAQ", "depth": "初筛", "verdict": "线索"})
+        for t in ("CHWY", "ULTA"):
+            self.valuate(t)
+
+    def valuate(self, t: str, run: str = RUN) -> Path:
+        path = self.j / "data" / f"valuation_{t}_test.md"
+        body = f"# 估值与时点包 {t}\n"
+        path.write_text(body, encoding="utf-8")
+        rec.log_event(run, "valuation", ticker=t, path=f"journal/data/{path.name}", peers=["A", "B"],
+                      sha256=hashlib.sha256(body.encode("utf-8")).hexdigest()[:16])
+        return path
 
     def tearDown(self):
         for p in self.ps:
@@ -206,7 +234,8 @@ class AnalystCheckTests(Base):
                 f"**判定**：{verdict}\n**检查表**\n"
                 "- 信号 ✅\n- 大盘过滤 ✅\n- 卫星仓 ✅\n- 单只上限 ✅\n- 风险档位 ✅\n- 冷却期 ✅\n- 财报 ✅\n"
                 f"- 你的券商持仓 ✅\n- 美元可用现金 {cash}\n**仓位与止损**：{size}\n"
-                "**机会本身**：保留 — 理由；额外依据：无；窗口内事件：无\n来源：Scout\n")
+                "**机会本身**：保留 — 理由；额外依据：无；窗口内事件：无\n"
+                f"估值：P/E 分位 40%（{vpack('CHWY')}）\n时点：两日 +26%\n" + PRO + "来源：Scout\n")
 
     def test_g_order_cross_mark_and_lines(self):
         self.watch("CHWY")
@@ -250,6 +279,42 @@ class AnalystCheckTests(Base):
         self.assertEqual(self.failed(self.run_check("B", FULL_B + "\n" + line, "2026-12-09-intraday.md")), [])
         pending = FULL_B.replace("无挂单。", "挂单状态待确认。")
         self.assertTrue(self.failed(self.run_check("B", pending + "\n" + line, "2026-12-09-intraday.md")))
+
+
+class QualityCheckTests(Base):
+    def test_valuation_pack_must_come_from_this_run_cited_and_unaltered(self):
+        self.watch("ULTA")
+        self.assertEqual(self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")), [])
+        name = "估值：ULTA 的估值包由本次 run 生成并被引用"
+        uncited = F_NOTE.replace(f"（{vpack('ULTA')}）", "")
+        self.assertIn(name, self.failed(self.run_check("F", uncited, "2026-12-09-ULTA.md")))
+        (self.j / "data" / "valuation_ULTA_test.md").write_text("# 手改过\n", encoding="utf-8")
+        self.assertIn(name, self.failed(self.run_check("F", F_NOTE, "2026-12-09-ULTA.md")))
+        other = self.valuate("DE", run="20261209-090000-0000")             # another run's pack does not count
+        note = F_NOTE.replace("# ULTA", "# DE").replace(vpack("ULTA"), f"journal/data/{other.name}")
+        self.watch("DE")
+        self.assertIn("估值：DE 的估值包由本次 run 生成并被引用",
+                      self.failed(self.run_check("F", note, "2026-12-09-DE.md")))
+
+    def test_f_needs_three_angles_horizon_type_and_the_review(self):
+        self.watch("ULTA")
+        for cut, item in (("同行中位 18 倍；", "估值三角：历史区间、同行、情景"),
+                          ("期限类型：事件；", "期限类型（长期 / 事件）"),
+                          ("- 最强反方 ✅ 写在最大反方证据\n", "专业复核：五项逐条标记")):
+            self.assertIn(item, self.failed(self.run_check("F", F_NOTE.replace(cut, ""), "2026-12-09-ULTA.md")))
+        unmarked = F_NOTE.replace("- 口径一致 ⚠️", "- 口径一致")
+        self.assertIn("专业复核：五项逐条标记", self.failed(self.run_check("F", unmarked, "2026-12-09-ULTA.md")))
+
+    def test_g_and_e_need_valuation_and_timing_lines(self):
+        self.watch("CHWY")
+        g = AnalystCheckTests.g(self, "计划未覆盖", "本次买入无对应规则仓位")
+        self.assertEqual(self.failed(self.run_check("G", g, "2026-12-09-CHWY.md")), [])
+        self.assertIn("估值与时点两行", self.failed(self.run_check("G", g.replace("时点：两日 +26%\n", ""),
+                                                             "2026-12-09-CHWY.md")))
+        self.assertIn("估值与时点两行", self.failed(self.run_check("E", E_NOTE.replace("时点：两日 +26%（4σ）。\n", ""),
+                                                             "2026-12-09-intraday.md")))
+        none = E_NOTE.split("**候选表**")[0] + "**候选表**：无（查了 EDGAR）\n**逐个分析**：无\n**最值得先查的一项**：无\n来源：x\n"
+        self.assertNotIn("估值与时点两行", self.failed(self.run_check("E", none, "2026-12-09-intraday.md")))
 
 
 class MemoryCheckTests(Base):
@@ -335,7 +400,7 @@ class MemoryCheckTests(Base):
 
     def test_horizon_needs_a_date_not_just_the_word(self):
         self.watch("ULTA")
-        note = F_NOTE.replace("保留；观察至 2027-01-05。", "保留；观察期待定。")
+        note = F_NOTE.replace("观察至 2027-01-05。", "观察期待定。")
         self.assertIn("观察期限写了日期或时长", self.failed(self.run_check("F", note, "2026-12-09-ULTA.md")))
 
 
