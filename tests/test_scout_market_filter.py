@@ -1,10 +1,11 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
 from scout import market_filter as mf
+from scout import market_filter
 
 
 def sessions(start: str, n: int) -> list[date]:
@@ -45,3 +46,34 @@ class MarketFilterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonthEndWatchTests(unittest.TestCase):
+    def series(self, last_close, end=date(2026, 12, 21)):
+        from scout.market_calendar import is_us_equity_trading_day
+        days, d = [], date(2025, 12, 1)
+        while d <= end:
+            if is_us_equity_trading_day(d):
+                days.append(d)
+            d += timedelta(days=1)
+        closes = [700.0 + (i % 2) * 7 for i in range(len(days))]     # about 1 % daily moves around 703.5
+        closes[-1] = last_close
+        return days, closes
+
+    def test_warns_near_the_bar_in_the_last_sessions(self):
+        days, closes = self.series(700.0, end=date(2026, 12, 23))
+        w = market_filter.month_end_watch(days, closes, date(2026, 12, 23))
+        self.assertIsNotNone(w)
+        self.assertEqual(w["month_end"], date(2026, 12, 31))
+        self.assertEqual(w["left"], 5)                                # 24 (half day), 26, 29, 30, 31; 25 is a holiday
+        self.assertEqual(w["act_on"], date(2027, 1, 4))
+        self.assertTrue(w["below"])
+        self.assertIn("01-04 开盘核心 SPY 卖出", market_filter.watch_text(w))
+
+    def test_silent_too_early_on_the_month_end_and_far_away(self):
+        days, closes = self.series(700.0)
+        self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 21)))      # 7 sessions left
+        days, closes = self.series(700.0, end=date(2026, 12, 31))
+        self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 31)))      # the close decides
+        days, closes = self.series(900.0, end=date(2026, 12, 23))
+        self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 23)))      # far above the bar

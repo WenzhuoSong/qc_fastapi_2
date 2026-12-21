@@ -76,6 +76,12 @@ async def items(today: date) -> list[dict]:
         if record:
             for _, x in out:
                 x["text"] += "。" + record[0]
+    try:                               # SPY near the filter bar in the last sessions of the month (user's request 2026-12-21)
+        watch = await market_filter.watch_now()
+        if watch:
+            urgent.append({"key": f"filter_watch:{watch['month_end']}", "text": market_filter.watch_text(watch), "buttons": []})
+    except Exception as exc:
+        logger.warning("month-end filter watch failed: %s", exc)
     tickers = sorted({t["ticker"] for t in held})
     if tickers:
         for r in await db.fetch_all(

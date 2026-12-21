@@ -116,6 +116,54 @@ async def bar_for(today: date) -> float | None:
     return month_end_bar([r["date"] for r in rows], [r["close"] for r in rows], today)
 
 
+WATCH_SESSIONS = 5     # user's request 2026-12-21: warn in the last sessions before a month end ...
+WATCH_SIGMAS = 2.0     # ... while SPY is within this many sigmas (daily sigma × √sessions left) of the bar
+
+
+def month_end_watch(dates: list[date], closes: list[float], today: date) -> dict | None:
+    """Before the month-end close decides the filter: the bar SPY must close at or above, how far the latest
+    close is from it in sigmas of the sessions left, and what happens either way. None outside the window,
+    on the month-end session itself (the close decides), when far from the bar, or when data is missing."""
+    end = today
+    while next_us_equity_trading_day(end).month == today.month:
+        end = next_us_equity_trading_day(end)
+    left = 0
+    d = today
+    while d < end:
+        d = next_us_equity_trading_day(d)
+        left += 1
+    if not dates or dates[-1] != today or not 0 < left <= WATCH_SESSIONS or not valid(closes[-1]):
+        return None
+    bar = month_end_bar(dates, closes, end)
+    tail = [c for c in closes[-64:] if valid(c)]
+    if bar is None or len(tail) < 40:
+        return None
+    rets = [math.log(b / a) for a, b in zip(tail, tail[1:])]
+    mu = sum(rets) / len(rets)
+    sigma = math.sqrt(sum((r - mu) ** 2 for r in rets) / (len(rets) - 1))
+    close = float(closes[-1])
+    gap = close / bar - 1
+    z = gap / (sigma * math.sqrt(left))
+    if abs(z) > WATCH_SIGMAS:
+        return None
+    return {"bar": bar, "close": close, "gap": gap, "z": z, "sigma": sigma, "left": left, "month_end": end,
+            "act_on": next_us_equity_trading_day(end), "below": close < bar}
+
+
+def watch_text(w: dict) -> str:
+    return (f"⚠️ 月末过滤临近：SPY 最新收盘 {w['close']:.2f}，{'低于' if w['below'] else '高于'}月末过滤线 {w['bar']:.2f} "
+            f"{abs(w['gap']) * 100:.1f}%（{w['z']:+.1f} 个剩余期波动），本月还剩 {w['left']} 个交易日。"
+            f"{w['month_end']:%m-%d} 收盘低于 {w['bar']:.2f} → 转避险，{w['act_on']:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；"
+            f"收在线上 → 不变。过滤线按 Scout 复权收盘（规则检验的口径）。")
+
+
+async def watch_now() -> dict | None:
+    d = completed()
+    rows = await db.fetch_all("SELECT date, close FROM scout.bars_daily WHERE ticker = :t AND date <= :d ORDER BY date",
+                              {"t": BENCHMARK, "d": d})
+    return month_end_watch([r["date"] for r in rows], [r["close"] for r in rows], d)
+
+
 def text(s: dict | None) -> str:
     if not s:
         return "大盘过滤：SPY 收盘或连续十个月末数据不足，状态未知，暂停新买并核对原待办"
