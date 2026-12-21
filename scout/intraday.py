@@ -641,6 +641,6 @@ async def run(push: bool = True, force: bool = False) -> dict:
             text = (text + "\n" + extra) if text else f"⏱ <b>盘中提醒</b> {datetime.now(ET):%H:%M} 美东\n" + extra
     except Exception as exc:
         logger.warning("prediction markets failed: %s", exc)
-    if push and result["alerts"]:
+    if push and (result["alerts"] or text):     # text alone: prediction-market moves, already claimed in their module
         summary["pushed"] = await store_batch(result["alerts"], text)
     return summary

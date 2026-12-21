@@ -199,3 +199,17 @@ class RenderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunPushTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_without_new_alerts_is_still_sent(self):
+        status = mock.Mock(is_open=False, market_date="2026-12-21")
+        scan = {"out": {}, "checked": {"trades": 0, "quotes": 0}, "alerts": []}
+        with mock.patch.object(intraday, "us_equity_market_status", return_value=status), \
+                mock.patch.object(intraday, "scan", mock.AsyncMock(return_value=scan)), \
+                mock.patch.object(intraday, "render", return_value="⏱ 盘中提醒"), \
+                mock.patch("scout.prediction.run", mock.AsyncMock(side_effect=RuntimeError("off"))), \
+                mock.patch.object(intraday, "store_batch", mock.AsyncMock(return_value=True)) as store:
+            summary = await intraday.run(push=True, force=True)
+        store.assert_awaited_once_with([], "⏱ 盘中提醒")
+        self.assertTrue(summary["pushed"])
