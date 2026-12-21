@@ -103,3 +103,19 @@ class EntriesMergeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StructureTests(unittest.TestCase):
+    def facts(self, rec, assets):
+        row = lambda v: {"val": v, "end": "2026-11-01", "form": "10-K", "filed": "2026-12-17"}
+        return {"facts": {"us-gaap": {"NotesAndLoansReceivableNetNoncurrent": {"units": {"USD": [row(rec)]}},
+                                      "Assets": {"units": {"USD": [row(assets)]}}}}}
+
+    def test_large_receivables_flag_a_captive_lender(self):
+        st = v.structure("XYZ", self.facts(40e9, 100e9))
+        self.assertTrue(st["captive_finance"])
+        self.assertAlmostEqual(st["receivables_share"], 0.4)
+
+    def test_ordinary_company_and_known_list(self):
+        self.assertFalse(v.structure("XYZ", self.facts(5e9, 100e9))["captive_finance"])
+        self.assertTrue(v.structure("DE", {"facts": {}})["captive_finance"])

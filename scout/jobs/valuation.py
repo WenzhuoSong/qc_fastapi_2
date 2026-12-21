@@ -304,10 +304,48 @@ def knowledge(keys) -> list[dict]:
 
 # --- report -------------------------------------------------------------------------------------------------------
 
+CAPTIVE_KNOWN = {"DE", "CAT", "PCAR", "CNH", "AGCO", "F", "GM", "HOG", "TM", "HMC", "STLA"}
+RECEIVABLES = ["FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss",
+               "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLossNoncurrent",
+               "NotesAndLoansReceivableNetNoncurrent", "LoansAndLeasesReceivableNetReportedAmount"]
+
+
+def latest_instant(facts: dict, concepts: list[str]) -> tuple[float | None, str | None]:
+    """The largest of the latest 10-K / 10-Q values among the concepts (balance-sheet items), with its date."""
+    best = (None, None)
+    for c in concepts:
+        rows = [r for r in facts["facts"].get("us-gaap", {}).get(c, {}).get("units", {}).get("USD", [])
+                if r.get("form") in ("10-K", "10-Q") and r.get("end") and "start" not in r]
+        if rows:
+            last = max(rows, key=lambda r: (r["end"], r.get("filed", "")))
+            if best[0] is None or (last["end"], last["val"]) > (best[1], best[0]):
+                best = (float(last["val"]), last["end"])
+    return best
+
+
+def structure(ticker: str, facts: dict) -> dict:
+    """Captive finance (user's review 2026-12-21, after DE): consolidated GAAP P/E, EV/EBITDA and cash-flow
+    proxies mix a manufacturing business with a lender whose debt is its raw material. Flag it; the analyst values
+    the parts (Damodaran: a finance arm on equity, the industrial part on operating value; inputs from the 10-K
+    segment tables, intersegment items eliminated)."""
+    rec, end = latest_instant(facts, RECEIVABLES)
+    assets, _ = latest_instant(facts, ["Assets"])
+    fresh = end and (datetime.now().date() - datetime.fromisoformat(end).date()).days <= 400
+    share = rec / assets if rec and assets and fresh else None       # an old filing's concept says nothing about today
+    flag = ticker in CAPTIVE_KNOWN or (share is not None and share >= 0.25)
+    return {"captive_finance": flag, "receivables_share": share, "as_of": end}
+
+
 def render(p: dict) -> str:
     h, t, s, e = p["history"], p["timing"], p["scenarios"], p["expectations"]
     L = [f"# 估值与时点包 {p['ticker']}（{p['made']}，价格 {p['price']}，{p['price_source']}）", "",
          "数字全部由 scout/jobs/valuation.py 计算；同行由分析师指定，理由写在笔记里。", ""]
+    st = p.get("structure") or {}
+    if st.get("captive_finance"):
+        share = f"融资应收占总资产 {st['receivables_share']:.0%}（{st['as_of']}）" if st.get("receivables_share") else "已知自带金融子公司"
+        L += ["## 0. 结构警示：含金融子公司", f"- {share}。合并口径的 P/E、EV/EBITDA、现金流代理和同行比较混了制造业务和放贷业务，"
+              "不能直接下结论。按分部估：制造业务用营业利润 / EV（不含金融子公司的债务），金融子公司用 P/B 对 ROE（或股权现金流），"
+              "两者相加再减公司层面净债务；输入取 10-K 分部表（抵销分部间往来）。做不到就在笔记里把这些口径标为 ⚠️ 无法判断。", ""]
     L += ["## 1. 历史区间（自身）", p.get("audit", ""), f"口径：{h['basis']}；{len(h['points'])} 个财年末点。",
           f"- 现在 P/E(TTM, GAAP) {num(h['pe_now'])}，在自身历年 P/E 中的分位 {pct(h['pe_pctile'], 0)}；"
           f"历年区间（最低 / 中位 / 最高）{' / '.join(num(x) for x in h['pe_range']) if h['pe_range'] else 'n/a'}",
@@ -455,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     pack = {"ticker": t, "made": made.isoformat(timespec="seconds"), "price": round(price, 2), "price_source": src,
             "peers": peer_rows, "peer_median": med, "self_snapshot": own, "audit": audit, "verified_shares": shares_now, "history": history,
             "expectations": exp, "comps": comps, "scenarios": sc, "timing": timing(closes, spy, price),
-            "long": long, "knowledge": knowledge(MOVE_ENTRIES)}
+            "long": long, "knowledge": knowledge(MOVE_ENTRIES), "structure": structure(t, facts)}
     stamp = made.strftime("%Y-%m-%d_%H%M%S")
     out = JOURNAL / "data" / f"valuation_{t}_{stamp}"
     out.parent.mkdir(parents=True, exist_ok=True)

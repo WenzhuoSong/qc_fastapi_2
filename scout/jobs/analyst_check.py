@@ -756,8 +756,10 @@ def check_quality(fmt: str, note: Path, text: str, run: str) -> list[Item]:
     elif key:
         part = block(text, "机会本身", SECTIONS["G"]) if fmt == "G" else block(text, "最值得先查的一项", SECTIONS["E"])
         miss = [a for a in ("估值：", "时点：") if a not in part]
+        if fmt == "E":                 # user's review 2026-12-21: the trend confirmation a value lead would need
+            miss += [a for a in ("入场条件：",) if a not in part]
         where = "机会本身" if fmt == "G" else "最值得先查的一项"
-        out.append(Item("估值与时点两行", not miss, f"「{where}」缺：{'、'.join(miss)}（各一行，数字来自估值包）"))
+        out.append(Item("估值与时点两行", not miss, f"「{where}」缺：{'、'.join(miss)}（各一行，数字来自估值包；E 另写入场条件，valuation.md §4）"))
     rv = block(text, REVIEW_LABEL, [REVIEW_LABEL, "来源", "记忆复核"])
     lines = rv.splitlines()
     miss = [x for x in REVIEW_ITEMS if not any(x in ln and re.search(r"✅|⚠️", ln) for ln in lines)]

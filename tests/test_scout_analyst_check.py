@@ -71,6 +71,7 @@ E_NOTE = f"""# 盘中 2026-12-09
 先查 CHWY：已做。市场看法：… 额外依据：有。什么结果会削弱它：Q4 < 35.2 亿。
 估值：P/E 分位 40%（{vpack("CHWY")}）。
 时点：两日 +26%（4σ）。
+入场条件：已在 200 日均线上方，满足。
 
 {PRO}
 来源：https://www.sec.gov/
@@ -279,6 +280,12 @@ class AnalystCheckTests(Base):
         self.assertEqual(self.failed(self.run_check("B", FULL_B + "\n" + line, "2026-12-09-intraday.md")), [])
         pending = FULL_B.replace("无挂单。", "挂单状态待确认。")
         self.assertTrue(self.failed(self.run_check("B", pending + "\n" + line, "2026-12-09-intraday.md")))
+
+
+class EntryConditionTests(Base):
+    def test_e_lead_needs_an_entry_condition(self):
+        note = E_NOTE.replace("入场条件：已在 200 日均线上方，满足。\n", "")
+        self.assertIn("估值与时点两行", self.failed(self.run_check("E", note, "2026-12-09-intraday.md")))
 
 
 class NonEventAngleTests(Base):
