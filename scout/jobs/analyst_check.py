@@ -779,6 +779,32 @@ def check_quality(fmt: str, note: Path, text: str, run: str) -> list[Item]:
     return out
 
 
+def citation_items(fmt: str, note: Path, text: str, run_id: str) -> list[Item]:
+    """Layers 1–5 (user's decision 2026-12-22): decision numbers carry verified citations (blocking), other
+    sections the same as a warning, and F / G need an independent verification of exactly this section."""
+    from scout.jobs import analyst_cite as cite
+
+    if fmt not in cite.DECISION:
+        return []
+    srcs = cite.sources_index()
+    decision = "\n".join(block(text, label, SECTIONS[fmt]) for label in cite.DECISION[fmt])
+    bad = cite.check_block(decision, srcs)
+    out = [Item("引用：决策段落的数字都有出处（数据 / 来源 / 推算 / 假设）", not bad,
+                "；".join(bad[:4]) + (f"；另 {len(bad) - 4} 处" if len(bad) > 4 else "")
+                + "（references/citations.md）", excusable=False)]
+    rest = text
+    for chunk in filter(None, decision.split("\n")):
+        rest = rest.replace(chunk, "")
+    soft = cite.check_block(rest, srcs)
+    out.append(Item("引用（研究段落）：数字有出处", not soft, "；".join(soft[:3]), warn=bool(soft)))
+    if fmt in "FG":
+        from scout.jobs import analyst_verify
+
+        ok, why = analyst_verify.status(run_id, note, text)
+        out.append(Item("独立复核：本节决策论断已由独立 agent 复核", ok, why, excusable=False))
+    return out
+
+
 EXTRA = {"E": check_e, "F": lambda t, d, r="": check_f(t, d), "G": lambda t, d, r="": check_g(t, d),
          "C": check_c, "B": check_b}
 NO_CHANGE = re.compile(r"规则状态与上次（纽约 (\d{1,2}:\d{2})）相同")
@@ -830,6 +856,7 @@ def run(fmt: str, note: Path, start: str | None, day: str | None, run_id: str | 
     for it in items:
         if not it.ok and RESEARCH.match(it.name):
             it.warn = True
+    items += citation_items(fmt, note, text, run_id)
     items.append(Item("来源", bool(re.search(r"^\s*(?:[-*]\s*)?(?:#+\s*)?(?:\*\*)?来源|https?://", text, re.M)),
                       "没有列来源（单独一行「来源：…」或链接；表格列名「发现来源」不算）", excusable=False))
     return items

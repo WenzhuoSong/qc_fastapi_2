@@ -126,6 +126,8 @@ class Base(unittest.TestCase):
                                               "| F007 | 12-08 | 解释：x | y | 12-12 | 开着 | |\n", encoding="utf-8")
         self.ps = [mock.patch.object(ac, "JOURNAL", self.j), mock.patch.object(rec, "JOURNAL", self.j),
                    mock.patch.object(rec, "now", return_value=datetime.fromisoformat(self.CLOCK))]
+        if not getattr(self, "CITATIONS", False):      # the citation layer has its own tests (CitationTests)
+            self.ps.append(mock.patch.object(ac, "citation_items", return_value=[]))
         for p in self.ps:
             p.start()
         for r in ("20261209-090000-0000", "20261209-110000-ffff"):
