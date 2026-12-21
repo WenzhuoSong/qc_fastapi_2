@@ -116,7 +116,7 @@ async def bar_for(today: date) -> float | None:
     return month_end_bar([r["date"] for r in rows], [r["close"] for r in rows], today)
 
 
-WATCH_SESSIONS = 5     # user's request 2026-12-21: warn in the last sessions before a month end ...
+WATCH_SESSIONS = 10    # user's request 2026-12-21 (widened from 5 the same day): warn in the last sessions before a month end ...
 WATCH_SIGMAS = 2.0     # ... while SPY is within this many sigmas (daily sigma × √sessions left) of the bar
 
 
@@ -155,6 +155,24 @@ def watch_text(w: dict) -> str:
             f"{abs(w['gap']) * 100:.1f}%（{w['z']:+.1f} 个剩余期波动），本月还剩 {w['left']} 个交易日。"
             f"{w['month_end']:%m-%d} 收盘低于 {w['bar']:.2f} → 转避险，{w['act_on']:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；"
             f"收在线上 → 不变。过滤线按 Scout 复权收盘（规则检验的口径）。")
+
+
+DAY_BAND = 0.015       # on the month-end session, push the live gap once when SPY is within this of the bar
+
+
+def is_month_end(day: date) -> bool:
+    return next_us_equity_trading_day(day).month != day.month
+
+
+def day_text(price: float, bar: float, day: date) -> str | None:
+    """Month-end session, afternoon: the live price against the bar (the close decides, not this price)."""
+    gap = price / bar - 1
+    if abs(gap) > DAY_BAND:
+        return None
+    act = next_us_equity_trading_day(day)
+    return (f"⚠️ 今天是月末：SPY 现价 {price:.2f}，月末过滤线 {bar:.2f}（{gap * 100:+.2f}%）。今天收盘决定："
+            f"收盘低于 {bar:.2f} → 转避险，{act:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；收在线上 → 不变。"
+            f"现价不算数，以 Scout 收盘后的结果为准；离线 0.1% 以内时先核对官方收盘。")
 
 
 async def watch_now() -> dict | None:

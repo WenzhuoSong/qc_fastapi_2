@@ -624,6 +624,17 @@ async def run(push: bool = True, force: bool = False) -> dict:
         from scout import execution
         phase = "open" if datetime.now(ET).hour < 12 else "afternoon"
         urgent = await execution.watchdog(today, phase)
+        try:                           # month-end session: the live gap to the filter bar, once in the afternoon
+            from scout import market_filter
+
+            if phase == "afternoon" and datetime.now(ET).hour >= 14 and market_filter.is_month_end(today):
+                bar = await market_filter.bar_for(today)
+                q = (await latest_quotes(["SPY"], today)).get("SPY") or {}
+                body = market_filter.day_text(q["last"], bar, today) if bar and q.get("last") and not q.get("stale") else None
+                if body:
+                    urgent[f"filter_day:{today}"] = await execution.deliver(f"filter_day:{today}", body, kind="filter_day")
+        except Exception as exc:
+            logger.warning("month-end filter push failed: %s", exc)
     result = await scan(today)
     out = result["out"]
     summary = {"execution": urgent, **result["checked"], "alerts": len(result["alerts"]), "kinds": sorted({a["kind"] for a in result["alerts"]}),

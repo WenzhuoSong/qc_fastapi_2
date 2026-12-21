@@ -777,3 +777,16 @@ class AnalystGateTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TwoTierTests(unittest.TestCase):
+    def test_research_checks_warn_and_execution_checks_block(self):
+        from scout.jobs import analyst_check as ac
+
+        for name in ("估值三角：历史区间、同行、情景", "专业复核：五项逐条标记", "估值与时点两行", "ACN：研究判断有正式标签",
+                     "期限类型（长期 / 事件）", "先查：关键核查已做（市场看法 / 额外依据 / 什么结果会削弱它）"):
+            self.assertTrue(ac.RESEARCH.match(name), name)
+        for name in ("数据时间", "交易类型匹配标的", "ACN：计划状态", "ACN：shadow.csv 有本次的记录", "来源", "检查表：每行有标记（✅ / ❌ / ⚠️ / ❔）"):
+            self.assertFalse(ac.RESEARCH.match(name), name)
+        self.assertFalse(ac.blocking(ac.Item("估值三角", False, warn=True)))
+        self.assertTrue(ac.blocking(ac.Item("数据时间", False)))

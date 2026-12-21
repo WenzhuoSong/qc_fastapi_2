@@ -142,6 +142,17 @@ class Item:
     ok: bool
     detail: str = ""
     excusable: bool = True       # memory, data time, sources and run binding: never excused by 未做
+    warn: bool = False           # research-quality check: shown, never blocks (two tiers, user's plan 2026-12-21)
+
+
+# Research-quality checks warn instead of blocking (user's plan 2026-12-21): execution (待执行, data time, G hard
+# rules, plan status), records (memory, shadow, falsifiers) and sources still block.
+RESEARCH = re.compile(r"^(估值|期限类型|专业复核|§3a|范围：价格隐含|范围：非事件|先查：关键核查|\S+：研究判断|"
+                      r"\S+：市场 / 新闻 / 产业 / 判断|\S+：深评)")
+
+
+def blocking(item: "Item") -> bool:
+    return not item.ok and not item.warn
 
 
 RUN_HEAD = re.compile(r"^## \d{1,2}:\d{2}", re.M)    # one answer = one `## HH:MM（纽约）…` section
@@ -816,6 +827,9 @@ def run(fmt: str, note: Path, start: str | None, day: str | None, run_id: str | 
         items += check_quality(fmt, note, text, run_id)
     if fmt != "B":
         items += mem
+    for it in items:
+        if not it.ok and RESEARCH.match(it.name):
+            it.warn = True
     items.append(Item("来源", bool(re.search(r"^\s*(?:[-*]\s*)?(?:#+\s*)?(?:\*\*)?来源|https?://", text, re.M)),
                       "没有列来源（单独一行「来源：…」或链接；表格列名「发现来源」不算）", excusable=False))
     return items
@@ -972,7 +986,7 @@ def gate(answer: str) -> str | None:
             text = note.read_text(encoding="utf-8")
             covered |= set(note_keys(fmt, note, text))
             expected |= set(run_keys(note, start))
-        failed = [i for i in items if not i.ok]
+        failed = [i for i in items if blocking(i)]
         real = (len(items) - len(failed), len(items))
         if (int(n), int(total)) != real:
             problems.append(f"{note}：核对行要写实际结果 {real[0]}/{real[1]} 通过（写的是 {n}/{total}）")
@@ -1055,8 +1069,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     items = run(a.format, a.note, a.section, a.date, a.run)
     for it in items:
-        print(("✅ " if it.ok else "❌ ") + it.name + ("" if it.ok or not it.detail else f"：{it.detail}"))
-    failed = sum(not it.ok for it in items)
+        mark = "✅ " if it.ok else "⚠️ " if it.warn else "❌ "
+        print(mark + it.name + ("" if it.ok or not it.detail else f"：{it.detail}") + ("（研究类，只告警）" if it.warn else ""))
+    failed = sum(blocking(it) for it in items)
     print(f"\n{len(items) - failed}/{len(items)} 通过" + ("" if not failed else "；先补齐 ❌ 项，或在回答里写明「未做（原因）」"))
     return 1 if failed else 0
 

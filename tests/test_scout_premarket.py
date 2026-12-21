@@ -280,3 +280,17 @@ class PremarketWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RollFixTests(unittest.TestCase):
+    def test_futures_far_from_their_etf_use_the_etf_move(self):
+        q = lambda c, stale=False: {"last": 1.0, "prev_close": 1.0, "change": c, "time_et": "12-21 09:00", "stale": stale}
+        out = premarket.roll_fix({"ES=F": q(0.0267), "SPY": q(0.0051), "NQ=F": q(0.006), "QQQ": q(0.005)})
+        self.assertAlmostEqual(out["ES=F"]["change"], 0.0051)
+        self.assertEqual(out["ES=F"]["roll_suspect"]["proxy"], "SPY")
+        self.assertNotIn("roll_suspect", out["NQ=F"])
+        row = premarket.quote_row("ES=F", "标普期货", out["ES=F"])
+        self.assertIn("按 SPY 盘前", row["较前收"])
+        self.assertIn("旧合约", row["说明"])
+        stale = premarket.roll_fix({"ES=F": q(0.0267), "SPY": q(0.0051, stale=True)})
+        self.assertAlmostEqual(stale["ES=F"]["change"], 0.0267)

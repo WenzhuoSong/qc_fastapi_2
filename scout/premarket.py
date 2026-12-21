@@ -42,6 +42,9 @@ ET = ZoneInfo("America/New_York")
 OVERNIGHT = (("ES=F", "标普期货"), ("NQ=F", "纳指期货"), ("RTY=F", "罗素期货"), ("^VIX", "VIX"),
              ("^TNX", "10 年美债收益率"), ("DX-Y.NYB", "美元指数"), ("CL=F", "原油"), ("GC=F", "黄金"),
              ("BTC-USD", "比特币"))
+ROLL_PROXY = {"ES=F": "SPY", "NQ=F": "QQQ", "RTY=F": "IWM"}
+ROLL_GAP = 0.01           # futures vs their ETF's pre-market move apart by more than this: the futures' previous close
+                          # is likely the expired contract's (Yahoo's continuous series around a quarterly roll)
 MAJOR_STOCKS = 150        # earnings of the most traded stocks are market events
 MOVE_THRESHOLD = 0.02     # pre-market move worth listing for watchlist names
 MAX_EARNINGS = 12
@@ -103,6 +106,19 @@ async def global_rows(session: date) -> list[dict]:
     return out
 
 
+def roll_fix(quotes: dict[str, dict]) -> dict[str, dict]:
+    """Replace a futures move that disagrees with its ETF's own pre-market move by more than ROLL_GAP (2026-12-21:
+    ES=F showed +2.67 % against SPY +0.51 % after the December roll) by the ETF's move, marked as such."""
+    out = dict(quotes)
+    for fut, etf in ROLL_PROXY.items():
+        f, e = quotes.get(fut), quotes.get(etf)
+        if not f or not e or f["stale"] or e["stale"] or f["change"] is None or e["change"] is None:
+            continue
+        if abs(f["change"] - e["change"]) > ROLL_GAP:
+            out[fut] = {**f, "change": e["change"], "roll_suspect": {"raw": f["change"], "proxy": etf}}
+    return out
+
+
 def quote_row(sym: str, name: str, q: dict | None) -> dict:
     if not q:
         return {"key": f"q.{sym}", "名称": name, "最新": "无数据"}
@@ -113,6 +129,11 @@ def quote_row(sym: str, name: str, q: dict | None) -> dict:
         row["较前收"] = f"{(q['last'] - q['prev_close']) * 100:+.1f}bp"
     else:
         row["较前收"] = _pct(q["change"], 2)
+    if q.get("roll_suspect"):
+        rs = q["roll_suspect"]
+        row["较前收"] = f"{_pct(q['change'], 2)}（按 {rs['proxy']} 盘前）"
+        row["说明"] = (f"期货报价较前收 {_pct(rs['raw'], 2)}，与 {rs['proxy']} 盘前相差超过 {ROLL_GAP * 100:.0f}%，"
+                     "前收可能是换月前的旧合约，改用 ETF 盘前涨跌")
     return row
 
 
@@ -489,7 +510,7 @@ async def build_pack(session: date, now: datetime | None = None) -> dict:
     reported, today, week = reported[:MAX_EARNINGS], today[:MAX_EARNINGS], week[:MAX_EARNINGS]
 
     shown = focus | {e["ticker"] for e in reported + today}
-    quotes = await latest_quotes([s for s, _ in OVERNIGHT] + sorted(shown), session)
+    quotes = roll_fix(await latest_quotes([s for s, _ in OVERNIGHT] + list(ROLL_PROXY.values()) + sorted(shown), session))
     names = {r["ticker"]: r["name"] for r in await db.fetch_all(
         "SELECT ticker, name FROM scout.instruments WHERE ticker = ANY(:t)", {"t": sorted(shown | {e['ticker'] for e in week})})}
     feats = {r["ticker"]: r["payload"] or {} for r in await db.fetch_all(

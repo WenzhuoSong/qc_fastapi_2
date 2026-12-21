@@ -71,9 +71,19 @@ class MonthEndWatchTests(unittest.TestCase):
         self.assertIn("01-04 开盘核心 SPY 卖出", market_filter.watch_text(w))
 
     def test_silent_too_early_on_the_month_end_and_far_away(self):
+        days, closes = self.series(700.0, end=date(2026, 12, 14))
+        self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 14)))      # 12 sessions left
         days, closes = self.series(700.0)
-        self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 21)))      # 7 sessions left
+        self.assertEqual(market_filter.month_end_watch(days, closes, date(2026, 12, 21))["left"], 7)
         days, closes = self.series(700.0, end=date(2026, 12, 31))
         self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 31)))      # the close decides
         days, closes = self.series(900.0, end=date(2026, 12, 23))
         self.assertIsNone(market_filter.month_end_watch(days, closes, date(2026, 12, 23)))      # far above the bar
+
+    def test_month_end_session_live_gap(self):
+        self.assertTrue(market_filter.is_month_end(date(2026, 12, 31)))
+        self.assertFalse(market_filter.is_month_end(date(2026, 12, 30)))
+        text = market_filter.day_text(731.0, 733.31, date(2026, 12, 31))
+        self.assertIn("-0.32%", text)
+        self.assertIn("01-04 开盘核心 SPY 卖出", text)
+        self.assertIsNone(market_filter.day_text(760.0, 733.31, date(2026, 12, 31)))

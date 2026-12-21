@@ -107,10 +107,21 @@ async def items(today: date) -> list[dict]:
     if pending:
         out.append((3, {"key": f"cand:{today}", "text": f"{len(pending)} 个候选等你决定：{'、'.join(r['ticker'] for r in pending)}"
                                                          "（卡片在收盘汇总之后，点按钮即可）", "buttons": []}))
+    exit_info: list[dict] = []
+    try:                               # thesis cards: exits 2–4 and each holding's distance to its exits (plan 2026-12-21)
+        from scout import theses
+
+        fired, exit_info = await theses.rows(held, today)
+        out += [(1, x) for x in fired]
+    except Exception as exc:
+        logger.warning("thesis exits failed: %s", exc)
     states = await _states([x["key"] for _, x in out])
     shown = [x for priority, x in sorted(out, key=lambda kv: kv[0]) if priority > 0
              if visible(states.get(x["key"]), today)]
-    return urgent + shown[:max(0, TODO_MAX - len(urgent))]
+    rows = urgent + shown[:max(0, TODO_MAX - len(urgent))]
+    if exit_info:                      # not an action: always last, never counted against TODO_MAX
+        rows.append({"key": f"exits:{today}", "text": "持仓离各出口：" + "；".join(x["text"] for x in exit_info), "buttons": []})
+    return rows
 
 
 def render(rows: list[dict], today: date) -> tuple[str, dict | None]:
