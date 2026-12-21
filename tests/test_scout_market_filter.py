@@ -16,7 +16,7 @@ class MarketFilterTests(unittest.TestCase):
         from scout.exit_redeploy import market_off
 
         rng = np.random.default_rng(1)
-        d = sessions("2018-01-02", 900)
+        d = [x for x in sessions("2018-01-02", 960) if mf.is_us_equity_trading_day(x)][:900]
         c = list(100 * np.exp(np.cumsum(rng.normal(0, 0.012, len(d)))))
         ours = [s["off"] for s in mf.states(d, c)]
         theirs = market_off(np.array(c), d)

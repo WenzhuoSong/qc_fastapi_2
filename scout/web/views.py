@@ -552,7 +552,7 @@ def trade_plan(o: dict, close: float | None, settings: dict | None = None, live:
     if outcome_hist:
         extra += f"<p class='small'><b>历史上</b>：{escape(outcome_hist.removeprefix('历史结局：'))}。目标是最好情况，不是预期结果。</p>"
     if settings is not None and o.get("status") in ("new", "triggered"):
-        sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o)))
+        sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o), ticker=o.get("ticker")))
         if sz:
             extra += f"<p class='small'><b>仓位</b>：{escape(sz)} · <a href='/trades?opp={escape(o['id'])}'>记录入场</a></p>"
     extra += event_html(o.get("evidence") or {})
@@ -1134,7 +1134,7 @@ def price_panel(pm: dict, live: dict | None, settings: dict | None, opp: dict | 
     entries = pm.get("entries") or []
     for en, es in zip(entries, st["entries"]):
         mid = (en["zone_lo"] + en["zone_hi"]) / 2
-        sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, pm.get("vol"))) if settings is not None else None
+        sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, pm.get("vol"), ticker=pm.get("ticker"))) if settings is not None else None
         link = (f" <a class='small' href='/trades?t={quote(ticker)}&plan={quote(en['name'])}'>按此计划记录买入</a>"
                 if ticker and es["state"] == "in_zone" else "")
         out.append(

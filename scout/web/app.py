@@ -821,7 +821,7 @@ async def trades_page(opp: str | None = None, t: str | None = None, plan: str | 
         en = next((x for x in pm.get("entries") or [] if x["name"] == plan), None)
         if en:
             mid = (en["zone_lo"] + en["zone_hi"]) / 2
-            sz = portfolio.size(mid, portfolio.holding_stop(mid), settings, pm.get("vol")) or {}
+            sz = portfolio.size(mid, portfolio.holding_stop(mid), settings, pm.get("vol"), ticker=universe.yahoo_symbol(t)) or {}
             pre = {"ticker": universe.yahoo_symbol(t), "entry": f"{mid:.2f}", "stop": f"{en['stop']:.2f}",
                    "target": f"{en['target1']:.2f}", "shares": str(sz.get("shares") or ""), "from": plan}
     if opp:
@@ -829,7 +829,7 @@ async def trades_page(opp: str | None = None, t: str | None = None, plan: str | 
         if o:
             stop = o.get("current_stop") or o["stop"]
             mid = (o["entry_lo"] + o["entry_hi"]) / 2
-            sz = portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o)) or {}
+            sz = portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o), ticker=o.get("ticker")) or {}
             pre = {"ticker": o["ticker"], "opp": o["id"], "entry": f"{mid:.2f}", "stop": f"{stop:.2f}",
                    "target": f"{o['target1']:.2f}", "shares": str(sz.get("shares") or "")}
     acct = settings.get("account_size")
@@ -845,7 +845,7 @@ async def trades_page(opp: str | None = None, t: str | None = None, plan: str | 
                     + f"）· 核心仓（Scout 之外）应约 ${acct - sat['used']:,.0f}</p>")
     filter_html = (f"<div class='card' style='margin-bottom:12px'>{sat_html}<b class='{'warn' if mf and mf['off'] else ''}'>"
                    f"{e(market_filter.text(mf))}</b><p class='small muted'>规则（2026-10-31 你的决定）：每月最后一个交易日收盘后，"
-                   "SPY 月末收盘低于最近 10 个月末收盘的均值即进入避险，按计划不新买入；回到均值之上恢复。已有持仓不因此卖出，"
+                   "SPY 月末收盘低于最近 10 个月末收盘的均值即进入避险，按计划不新买入；回到或高于均值恢复。避险时下一开盘核心仓转现金，恢复时核对买回。卫星仓"
                    "照常按回落 20% 管理。1999–2026 年回放：最大回撤从 −54% 降到 −22%、2008 年从 −35% 降到 −7%，"
                    "代价是每年约少 1.5 个百分点，2012 年以后落后于一直持有（2020 年的急跌月度规则来不及反应）。"
                    "卫星仓 = 这里记录的未平仓个股按最近收盘的市值，上限按账户规模计算（2026-10-31 你的决定：先设 25%）；"

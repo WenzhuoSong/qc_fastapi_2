@@ -33,7 +33,12 @@ COOLDOWN_SESSIONS = 10   # a buy this soon after a losing exit in the same sub-i
 async def get_settings() -> dict:
     """Saved settings over the defaults, plus 'satellite_used': the open trades' market value now."""
     rows = await db.fetch_all("SELECT key, value FROM scout.user_settings WHERE key = ANY(:k)", {"k": list(DEFAULTS)})
-    return {**DEFAULTS, **{r["key"]: r["value"] for r in rows}, "satellite_used": satellite_value(await trades(open_only=True))}
+    held = await trades(open_only=True)
+    quantities = Counter()
+    for t in held:
+        quantities[t["ticker"]] += metrics(t)["remaining"]
+    return {**DEFAULTS, **{r["key"]: r["value"] for r in rows}, "satellite_used": satellite_value(held),
+            "core_used": core_value(held), "held_qty": dict(quantities)}
 
 
 def satellite_value(open_rows: list[dict]) -> float:
@@ -76,11 +81,22 @@ async def save_settings(values: dict) -> None:
 
 # ── Sizing ──
 
-def size(entry: float, stop: float, settings: dict, vol: float | None = None) -> dict | None:
+def core_room(settings):
+    account = settings.get("account_size")
+    if not account or "core_used" not in settings or settings.get("satellite_max_pct") is None:
+        return None
+    return max(0, account - max(account * settings["satellite_max_pct"], settings["satellite_used"]) - settings["core_used"])
+
+
+def size(entry: float, stop: float, settings: dict, vol: float | None = None, *, ticker=None) -> dict | None:
     """Shares so that a stop-out loses risk_pct of the account, capped by max_position_pct, given
     the stock's 63-day volatility by vol_budget_pct: the position's typical monthly move (1σ) costs at
     most that share of the account (Magee's composite leverage; the risk study's 1 / past-volatility weights),
     and by the satellite's room left under satellite_max_pct (when settings carry 'satellite_used')."""
+    from scout import levels
+    if ticker and levels.is_core(ticker):
+        return None
+    existing = settings.get("held_qty", {}).get(ticker, 0)
     risk_per_share = entry - stop
     account = settings.get("account_size")
     if risk_per_share <= 0 or entry <= 0:
@@ -90,13 +106,14 @@ def size(entry: float, stop: float, settings: dict, vol: float | None = None) ->
                 "vol": vol}
     budget = account * settings["risk_pct"]
     shares = math.floor(budget / risk_per_share)
-    limits = {"position": math.floor(account * settings["max_position_pct"] / entry)}
+    limits = {"position": max(0, math.floor(account * settings["max_position_pct"] / entry - existing))}
     vcap = position_risk.vol_cap_shares(entry, vol, account, settings.get("vol_budget_pct") or position_risk.VOL_BUDGET)
     if vcap is not None:
-        limits["vol"] = vcap
+        limits["vol"] = max(0, math.floor(vcap - existing))
     sat = satellite({**settings, "account_size": account})
     if sat:
-        limits["satellite"] = math.floor(sat["room"] / entry)
+        room = min(sat["room"], max(0, account - settings.get("core_used", 0) - sat["used"]))
+        limits["satellite"] = math.floor(room / entry)
     limit = min(limits, key=limits.get)
     capped = limit if shares > limits[limit] else None
     shares = min(shares, limits[limit])
@@ -411,6 +428,24 @@ def concentration(items: list[dict]) -> list[str]:
 
 # ── Holdings risk (Edwards & Magee ch. 31, 38, 41–43) ──
 
+def stress(rows, account):
+    """Static shocks to observed long exposure. No assumption of fills at stop prices."""
+    from scout import levels
+
+    exposure = Counter()
+    missing = []
+    for t in rows:
+        m = metrics(t)
+        if not m.get("price"):
+            missing.append(t["ticker"])
+            continue
+        exposure["核心" if levels.is_core(t["ticker"]) else "卫星"] += m["price"] * m["remaining"]
+    loss = exposure["核心"] * .10 + exposure["卫星"] * .20
+    return {"假设": "核心跌10%、卫星跌20%，同时发生，未假设止损成交，非最大损失或预测",
+            "范围": "仅 Scout 有收盘价的余仓，未含外部 B0 或挂单", "缺价": missing,
+            "模拟亏损美元": round(loss, 2), "占账户": loss / account if account and not missing else None}
+
+
 async def holdings_risk(open_rows: list[dict], account: float | None) -> dict:
     """The open positions' volatility with correlations (last 63 sessions), risk tiers and
     outstanding sell signals."""
@@ -434,6 +469,7 @@ async def holdings_risk(open_rows: list[dict], account: float | None) -> dict:
         returns[tk] = [y / x - 1 for x, y in zip(px, px[1:])]
     out = {"vol": position_risk.portfolio_vol(values, returns, account), "invested": sum(values.values()),
            "tiers": tiers, "signals": []}
+    out["stress"] = stress(open_rows, account)
     for t in open_rows:
         sig = position_risk.adherence(t, [], today).get("signal")
         if sig:

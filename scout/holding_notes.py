@@ -195,7 +195,7 @@ def key_items(g: dict, items: list[dict], market_day: dict | None, mfilter: dict
     if near:
         out.append((4, f"{'、'.join(near)} 离止损的距离在 1 个月正常波动之内，平常的波动就可能碰到"))
     if mfilter and mfilter.get("off"):
-        out.append((1, "大盘过滤处于避险：按计划不新买入，持仓照旧按止损管理"))
+        out.append((1, "大盘过滤处于避险：按计划不新买入，核心仓按规则转现金，卫星仓照旧按止损管理"))
     if market_day:
         hd = market_day.get("holdings") or {}
         word = "大涨日" if market_day["up"] else "大跌日"

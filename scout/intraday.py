@@ -367,7 +367,9 @@ async def buy_alerts(quotes: dict, settings: dict, today: date) -> tuple[list[di
     from scout.detectors import registry
 
     mf = await market_filter.current()
-    if mf and mf["off"]:
+    if not mf:
+        return [], "大盘过滤未知，暂停新买"
+    if mf["off"]:
         return [], "大盘过滤为避险"
     sat = portfolio.satellite(settings)
     if sat and sat["room"] <= 0:
@@ -384,7 +386,7 @@ async def buy_alerts(quotes: dict, settings: dict, today: date) -> tuple[list[di
             continue
         for kind, text in opportunity_events(o, q["last"], today, det.trigger_window, True):
             mid = (o["entry_lo"] + o["entry_hi"]) / 2
-            sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o))) if kind == "opp_zone" else None
+            sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o), ticker=o.get("ticker"))) if kind == "opp_zone" else None
             out.append({"key": f"{kind}:{o['id']}", "kind": kind, "ticker": o["ticker"],
                         "payload": {"text": text, "price": q["last"], "time_et": q["time_et"], "rule": det.label, "size": sz}})
     return out, None
@@ -467,7 +469,9 @@ async def scan(today: date) -> dict:
     buys, why_not = await buy_alerts(quotes, settings, today)
     alerts += buys
 
-    fresh = await _claim(alerts)
+    seen = {r["key"] for r in await db.fetch_all(
+        "SELECT key FROM scout.alerts WHERE key = ANY(:k)", {"k": [a["key"] for a in alerts]})} if alerts else set()
+    fresh = list({a["key"]: a for a in alerts if a["key"] not in seen}.values())
     moves, market = _top(fresh, "hold_move"), _top(fresh, "market").get(None)
     blocks = sorted({a["ticker"] for a in fresh if a["kind"] in ("hold_move", "trade_stop") or (a["kind"] == "news" and a["ticker"] in first)})
     movers = [first[tk] for tk in blocks if tk in first]
@@ -487,8 +491,7 @@ async def scan(today: date) -> dict:
         if a["kind"] in ("hold_move", "trade_stop", "market"):
             snap = out["market"] if a["kind"] == "market" else next((h for h in out["holdings"] if h["ticker"] == a["ticker"]), None)
             if snap is not None:
-                await db.execute("UPDATE scout.alerts SET payload = CAST(:p AS JSONB) WHERE key = :k",
-                                 {"k": a["key"], "p": db.jsonb({**snap, "level": a["payload"].get("level")})})
+                a["payload"] = {**snap, "level": a["payload"].get("level")}
     return {"checked": {"trades": len(held_rows), "quotes": len(quotes)}, "alerts": fresh, "out": out}
 
 
@@ -516,7 +519,7 @@ def market_lines(m: dict) -> list[str]:
     lines.append(pnl)
     if m.get("filter_bar"):
         lines.append(f"  大盘过滤只看月末收盘：这个月最后一个交易日 SPY 收在 {m['filter_bar']:.2f} 以下才转为避险，"
-                     f"现在{'高出' if m['filter_gap'] >= 0 else '低于'}它 {abs(m['filter_gap']) * 100:.1f}%；核心仓位盘中不需要操作")
+                     f"现在{'高出' if m['filter_gap'] >= 0 else '低于'}它 {abs(m['filter_gap']) * 100:.1f}%；盘中不产生新信号，原有待办仍需核对")
     return [x for x in lines if x]
 
 
@@ -591,14 +594,39 @@ def render(out: dict, now: datetime, parts: tuple[str, ...] = PUSHED) -> str | N
     return "\n".join(lines)
 
 
+async def store_batch(rows, body):
+    """Record dashboard events and deliver the enabled subset atomically with respect to other workers."""
+    import asyncio
+    from sqlalchemy import text
+    from scout import telegram
+
+    async with db.session() as session:
+        async with session.begin():
+            for row in sorted(rows, key=lambda r: r["key"]):
+                result = await session.execute(text(
+                    "INSERT INTO scout.alerts (key, kind, ticker, payload) VALUES (:key,:kind,:ticker,CAST(:payload AS JSONB)) "
+                    "ON CONFLICT DO NOTHING RETURNING key"), {**row, "payload": db.jsonb(row.get("payload"))})
+                if not result.first():
+                    # Another scan won. Roll back the whole batch so no unreported key is consumed.
+                    raise RuntimeError("盘中提醒并发冲突，下次扫描重查")
+            if body and not await asyncio.wait_for(telegram.send(body), timeout=25):
+                raise RuntimeError("盘中提醒未获确认，下次扫描重查")
+    return bool(body)
+
+
 async def run(push: bool = True, force: bool = False) -> dict:
     status = us_equity_market_status()
     if not status.is_open and not force:
         return {"skipped": status.phase}
     today = date.fromisoformat(status.market_date)
+    urgent = {}
+    if push and status.is_open:
+        from scout import execution
+        phase = "open" if datetime.now(ET).hour < 12 else "afternoon"
+        urgent = await execution.watchdog(today, phase)
     result = await scan(today)
     out = result["out"]
-    summary = {**result["checked"], "alerts": len(result["alerts"]), "kinds": sorted({a["kind"] for a in result["alerts"]}),
+    summary = {"execution": urgent, **result["checked"], "alerts": len(result["alerts"]), "kinds": sorted({a["kind"] for a in result["alerts"]}),
                **({"buys_paused": out["buy_block"]} if out.get("buy_block") else {})}
     text = render(out, datetime.now(ET))
     try:                               # prediction markets: near events and the holdings' markets, moves reported once
@@ -613,9 +641,6 @@ async def run(push: bool = True, force: bool = False) -> dict:
             text = (text + "\n" + extra) if text else f"⏱ <b>盘中提醒</b> {datetime.now(ET):%H:%M} 美东\n" + extra
     except Exception as exc:
         logger.warning("prediction markets failed: %s", exc)
-    if push and text:
-        from scout import telegram
-
-        await telegram.send(text)
-        summary["pushed"] = True
+    if push and result["alerts"]:
+        summary["pushed"] = await store_batch(result["alerts"], text)
     return summary

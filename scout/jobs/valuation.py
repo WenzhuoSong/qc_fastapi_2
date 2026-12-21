@@ -77,6 +77,26 @@ def split_factor(splits: pd.Series, when: pd.Timestamp) -> float:
     return float(np.prod(later)) if len(later) else 1.0
 
 
+def verify_shares(cover, splits, asof, snapshot):
+    """Latest filed cover count, moved to quote basis. Reject conflicting classes and stale counts."""
+    rows = [e for e in cover if e.get("end") and e.get("filed") and e["end"] <= e["filed"] <= asof]
+    if not rows:
+        return None, "缺已披露的 SEC 股本"
+    end = max(e["end"] for e in rows)
+    counts = {e["val"] for e in rows if e["end"] == end}
+    if len(counts) != 1 or (pd.Timestamp(asof) - pd.Timestamp(end)).days > 135:
+        return None, f"{end} 股本过期或多类别冲突"
+    ratio = split_factor(splits, pd.Timestamp(end))
+    n = counts.pop() * ratio
+    checks = [snapshot.get("sharesOutstanding")]
+    if snapshot.get("marketCap") and snapshot.get("regularMarketPrice", 0) and snapshot["regularMarketPrice"] > 0:
+        checks.append(snapshot["marketCap"] / snapshot["regularMarketPrice"])
+    if not math.isfinite(n) or n <= 0 or len(checks) != 2 or any(
+            not x or not math.isfinite(x) or not .9 <= n / x <= 1.1 for x in checks):
+        return None, f"{end} 股本与 Yahoo 股数、市值交叉核验不足或偏差超过 10%，查拆股及类别"
+    return n, f"SEC {end} × 后续拆股系数 {ratio:g} = {n:,.0f} 股，已与 Yahoo 股数及市值核对"
+
+
 def own_history(facts: dict, closes: pd.Series, splits: pd.Series, price: float, ttm_ni: float | None,
                 ttm_rev: float | None, shares_now: float | None) -> dict:
     _, ni_rows = ie.entries(facts, ie.FLOW["net_income"])
@@ -84,7 +104,7 @@ def own_history(facts: dict, closes: pd.Series, splits: pd.Series, price: float,
     _, sh_rows = ie.entries(facts, ie.FLOW["diluted_shares"], "shares")
     ni = {e["end"]: e["val"] for e in ie.annuals(ni_rows)}
     rev = {e["end"]: e["val"] for e in ie.annuals(rev_rows)}
-    sh = {e["end"]: e["val"] for e in ie.annuals(sh_rows)}
+    sh = {e["end"]: e["val"] * split_factor(splits, pd.Timestamp(e["filed"])) for e in ie.annuals(sh_rows)}
     points = []
     med_sh = statistics.median(sh.values()) if sh else None
     ends = sorted(set(ni) & set(rev) & set(sh))
@@ -97,7 +117,9 @@ def own_history(facts: dict, closes: pd.Series, splits: pd.Series, price: float,
         px = closes.loc[:ts]
         if px.empty or (ts - px.index[-1]).days > 10:
             continue
-        shares = sh[end] * split_factor(splits, ts)          # onto today's split basis, like the prices
+        if sh[end] <= 0 or rev[end] <= 0:
+            continue
+        shares = sh[end]  # later filings may already restate comparative EPS/share counts for splits
         mcap = float(px.iloc[-1]) * shares
         points.append({"fiscal_end": end, "price": round(float(px.iloc[-1]), 2),
                        "pe": mcap / ni[end] if ni[end] > 0 else None, "ps": mcap / rev[end],
@@ -128,7 +150,7 @@ def snapshot(yf, ticker: str) -> dict:
     except Exception as exc:                            # a peer that fails is reported, not dropped silently
         return {"ticker": ticker, "error": str(exc)[:120]}
     row = {"ticker": ticker, "name": info.get("shortName")}
-    for k in PEER_FIELDS:
+    for k in (*PEER_FIELDS, "sharesOutstanding", "marketCap", "regularMarketPrice"):
         v = info.get(k)
         row[k] = float(v) if isinstance(v, (int, float)) and math.isfinite(v) else None
     return row
@@ -176,7 +198,7 @@ def payout_ratio(flows: dict, dividends: list[dict], years: int = 3) -> float | 
     dv = {e["end"]: e["val"] for e in ie.annuals(dividends)}
     ends = sorted(ni)[-years:]
     total_ni = sum(ni[e] for e in ends)
-    if not ends or total_ni <= 0:
+    if len(ends) < years or total_ni <= 0 or not all(e in bb or e in dv for e in ends):
         return None
     return max(0.0, min(1.0, sum(bb.get(e, 0) + dv.get(e, 0) for e in ends) / total_ni))
 
@@ -184,30 +206,34 @@ def payout_ratio(flows: dict, dividends: list[dict], years: int = 3) -> float | 
 def scenarios(rev0, shares, cagr5, margins, pes, override: dict | None, payout: float | None = None) -> dict:
     """Defaults from the company's recent record: growth = 5-year revenue CAGR (halved / as is / × 1.5); margin =
     last 5 fiscal years' min / median / max; exit P/E = last 10 fiscal years' 25th / 50th / 75th percentile."""
-    base_g = cagr5 if cagr5 is not None else 0.0
+    base_g = cagr5
     m5, p10 = margins[-5:], pes[-10:]
     default = {
-        "bear": {"growth": base_g / 2, "margin": quantile(m5, 0), "exit_pe": quantile(p10, 0.25)},
+        "bear": {"growth": None if base_g is None else base_g - abs(base_g) / 2, "margin": quantile(m5, 0), "exit_pe": quantile(p10, 0.25)},
         "base": {"growth": base_g, "margin": quantile(m5, 0.5), "exit_pe": quantile(p10, 0.5)},
-        "bull": {"growth": base_g * 1.5 if base_g > 0 else base_g + 0.03, "margin": quantile(m5, 1),
+        "bull": {"growth": None if base_g is None else base_g + abs(base_g) / 2, "margin": quantile(m5, 1),
                  "exit_pe": quantile(p10, 0.75)},
     }
     for v in default.values():
         v["payout"] = payout or 0.0
+    if override and (set(override) - set(default) or any(set(v) - set(default[k]) for k, v in override.items())):
+        raise ValueError("未知情景或字段")
     spec = {k: {**v, **(override or {}).get(k, {})} for k, v in default.items()}
     out = {"inputs": spec, "source": "自定义（见笔记理由）" if override else
-           "默认：公司近年记录（增速 = 5 年收入 CAGR ×0.5 / ×1 / ×1.5；净利率 = 近 5 年最低 / 中位 / 最高；"
+           "默认：公司近年记录（增速 = 5 年收入 CAGR ± 其绝对值的一半；净利率 = 近 5 年最低 / 中位 / 最高；"
            "退出 P/E = 近 10 年 25 / 50 / 75 分位，GAAP 口径）"}
     for k, v in spec.items():
-        if None in (v["growth"], v["margin"], v["exit_pe"]) or not shares or not rev0:
+        if (any(x is None or not math.isfinite(x) for x in v.values()) or not shares or shares <= 0
+                or not rev0 or rev0 <= 0 or v["growth"] <= -1 or not 0 < v["margin"] <= 1
+                or v["exit_pe"] <= 0 or not 0 <= v["payout"] <= 1):
             out[k] = None
             continue
         out[k] = {f"r{int(r * 100)}": scenario_value(rev0, v["growth"], v["margin"], v["exit_pe"], r, shares, v["payout"])
                   for r in RATES}
     b = spec["base"]
-    if None not in (b["growth"], b["margin"], b["exit_pe"]) and shares and rev0:
-        ms = sorted({round(x, 4) for x in (spec["bear"]["margin"], b["margin"], spec["bull"]["margin"]) if x})
-        ps = sorted({round(x, 1) for x in (spec["bear"]["exit_pe"], b["exit_pe"], spec["bull"]["exit_pe"]) if x})
+    if out["base"]:
+        ms = sorted({round(x, 4) for x in (spec["bear"]["margin"], b["margin"], spec["bull"]["margin"]) if x and math.isfinite(x) and x > 0})
+        ps = sorted({round(x, 1) for x in (spec["bear"]["exit_pe"], b["exit_pe"], spec["bull"]["exit_pe"]) if x and math.isfinite(x) and x > 0})
         out["grid"] = {"growth": b["growth"], "r": 0.09, "margins": ms, "exit_pes": ps,
                        "values": [[scenario_value(rev0, b["growth"], m, p, 0.09, shares, b["payout"]) for p in ps] for m in ms]}
     return out
@@ -220,7 +246,7 @@ def timing(closes: pd.Series, spy: pd.Series, price: float) -> dict:
     if price and (c.empty or abs(c.iloc[-1] - price) > 1e-9):
         c = pd.concat([c, pd.Series([price], index=[c.index[-1] + pd.Timedelta(days=1)])])
     lr = np.log(c).diff()
-    sigma = float(lr.iloc[-64:-1].std())
+    sigma = float(lr.iloc[-64:-1].std()) if len(c) >= 65 else None
     out = {"sigma_daily": sigma, "moves": {}}
     for n in (1, 2, 5):
         if len(c) > n:
@@ -229,7 +255,9 @@ def timing(closes: pd.Series, spy: pd.Series, price: float) -> dict:
     y = c.iloc[-253:]
     out["high_52w"], out["low_52w"] = float(y.max()), float(y.min())
     out["from_high"], out["from_low"] = float(c.iloc[-1] / y.max() - 1), float(c.iloc[-1] / y.min() - 1)
-    out["ret_1y"] = float(c.iloc[-1] / y.iloc[0] - 1)
+    if len(y) < 253:
+        out.update(high_52w=None, low_52w=None, from_high=None, from_low=None)
+    out["ret_1y"] = float(c.iloc[-1] / y.iloc[0] - 1) if len(y) == 253 else None
     for n in (50, 200):
         if len(c) >= n:
             out[f"vs_ma{n}"] = float(c.iloc[-1] / c.iloc[-n:].mean() - 1)
@@ -238,7 +266,7 @@ def timing(closes: pd.Series, spy: pd.Series, price: float) -> dict:
     m_now = out["moves"].get(n_span, {}).get("ret")
     base = {"span": n_span, "threshold": m_now}
     hist = closes.iloc[:-1]
-    s = spy.reindex(hist.index).ffill()
+    s = spy.reindex(hist.index)
     if m_now is not None and len(hist) > 300:
         span_ret = hist / hist.shift(n_span) - 1
         same = span_ret >= m_now if m_now > 0 else span_ret <= m_now
@@ -280,7 +308,7 @@ def render(p: dict) -> str:
     h, t, s, e = p["history"], p["timing"], p["scenarios"], p["expectations"]
     L = [f"# 估值与时点包 {p['ticker']}（{p['made']}，价格 {p['price']}，{p['price_source']}）", "",
          "数字全部由 scout/jobs/valuation.py 计算；同行由分析师指定，理由写在笔记里。", ""]
-    L += ["## 1. 历史区间（自身）", f"口径：{h['basis']}；{len(h['points'])} 个财年末点。",
+    L += ["## 1. 历史区间（自身）", p.get("audit", ""), f"口径：{h['basis']}；{len(h['points'])} 个财年末点。",
           f"- 现在 P/E(TTM, GAAP) {num(h['pe_now'])}，在自身历年 P/E 中的分位 {pct(h['pe_pctile'], 0)}；"
           f"历年区间（最低 / 中位 / 最高）{' / '.join(num(x) for x in h['pe_range']) if h['pe_range'] else 'n/a'}",
           f"- 现在 P/S {num(h['ps_now'], 2)}，分位 {pct(h['ps_pctile'], 0)}；历年区间 "
@@ -310,10 +338,8 @@ def render(p: dict) -> str:
     c = p["comps"]
     L += ["", "## 3b. 按下一财年一致预期的倍数估值（交叉核对）",
           f"- 下一财年 EPS 一致预期 {num(c['next_fy_eps'], 2)}；现价 / 下一财年 EPS = {num(c['price_on_next_fy'])} 倍",
-          f"- × 自身历年 P/E 中位 → {num(c['at_own_median_pe'])}；× 同行远期 P/E 中位 → {num(c['at_peer_forward_pe'])}",
-          f"- 口径差：一致预期 EPS ÷ GAAP TTM EPS（{num(c['gaap_ttm_eps'], 2)}）= {num(c['adjusted_gap'], 2)} 倍"
-          + ("。⚠️ 差距大：一致预期多半是调整后（non-GAAP）口径，历史 P/E 是 GAAP 口径，两者不能直接相乘比较；"
-             "要么在笔记里解释调整项（股权激励、重组、摊销等）是否真实可持续，要么只用同口径" if (c['adjusted_gap'] or 0) > 1.5 else "")]
+          f"- 同行远期倍数粗估 {num(c['at_peer_forward_pe'])}，需另核财年与调整口径。",
+          "- 下一财年预期与历史 GAAP 口径未对齐，不套历史倍数。TTM 净利÷当前股数并非报表稀释 EPS。"]
     L += ["", f"## 4. 情景（{s['source']}；期间 {YEARS} 年返还给股东的现金 + {YEARS} 年后按退出 P/E 的价值，都折现到今天；"
               "不是目标价）", s.get("payout_source", ""),
           "| 情景 | 5 年收入年增 | 净利率 | 退出 P/E | 返还比例 | 价值 r 8% | r 9% | r 10% | 相对现价（r 9%） |",
@@ -363,7 +389,9 @@ def main(argv: list[str] | None = None) -> int:
     import yfinance as yf
     t = a.ticker.upper()
     peers = [x.strip().upper() for x in a.peers.split(",") if x.strip()]
-    if not 2 <= len(peers) <= 6:
+    if a.price is not None and (not math.isfinite(a.price) or a.price <= 0):
+        ap.error("price must be positive and finite")
+    if t in peers or len(set(peers)) != len(peers) or not 2 <= len(peers) <= 6:
         ap.error("name 2–6 peers")
     hist = yf.download([t, "SPY"], period="max", interval="1d", progress=False, auto_adjust=False)["Close"]
     closes, spy = hist[t].dropna(), hist["SPY"].dropna()
@@ -375,23 +403,32 @@ def main(argv: list[str] | None = None) -> int:
         price, src = float(np.ravel(intraday.values)[-1]), f"Yahoo 5 分钟线 {intraday.index[-1]}"
     else:
         price, src = float(closes.iloc[-1]), f"Yahoo 收盘 {closes.index[-1].date()}"
+    if not math.isfinite(price) or price <= 0:
+        ap.error("invalid quote")
     if not intraday.empty and closes.index[-1].date() == pd.Timestamp(intraday.index[-1]).date():
         closes = closes.iloc[:-1]                     # today's partial bar: the live price stands for today
     splits = yf.Ticker(t).splits
     facts = ie.fetch(a.cik or ie.cik_for(t))
     flows = {k: ie.entries(facts, v, "shares" if k == "diluted_shares" else "USD")[1] for k, v in ie.FLOW.items()}
-    ttm_rev, ttm_ni = ie.ttm(flows["revenue"])[0], ie.ttm(flows["net_income"])[0]
+    (ttm_rev, rev_end), (ttm_ni, ni_end) = ie.ttm(flows["revenue"]), ie.ttm(flows["net_income"])
     cover = facts["facts"].get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
-    shares_now = max(cover, key=lambda e: e["end"])["val"] if cover else None
+    from scout.market_calendar import MARKET_TZ
+    asof = datetime.now(MARKET_TZ).date().isoformat()
+    own = snapshot(yf, t)
+    shares_now, audit = verify_shares(cover, splits, asof, own)
+    if not rev_end or rev_end != ni_end or not 0 <= (pd.Timestamp(asof) - pd.Timestamp(rev_end)).days <= 150:
+        shares_now = None
+        audit += "。TTM 过期或错期，暂停当前估值"
+    audit += f"。TTM 收入 {rev_end}，净利 {ni_end}。"
     history = own_history(facts, closes, splits, price, ttm_ni, ttm_rev, shares_now)
     peer_rows = [snapshot(yf, x) for x in peers]
     med = {k: statistics.median([r[k] for r in peer_rows if r.get(k) is not None])
-           if [r[k] for r in peer_rows if r.get(k) is not None] else None for k in PEER_FIELDS}
+           if sum(r.get(k) is not None for r in peer_rows) >= 2 else None for k in PEER_FIELDS}
     ann_rev, ann_ni = ie.annuals(flows["revenue"]), ie.annuals(flows["net_income"])
     long = {"rev_cagr5": ie.cagr(ann_rev, 5), "rev_cagr10": ie.cagr(ann_rev, 10), "ni_cagr5": ie.cagr(ann_ni, 5),
             "ni_cagr10": ie.cagr(ann_ni, 10),
             "margin_range": [quantile(history["margins"], q) for q in (0, 0.5, 1)] if history["margins"] else [None] * 3}
-    pes = [x["pe"] for x in history["points"] if x["pe"]]
+    pes = [x["pe"] for x in history["points"] if x["pe"] and 0 < x["pe"] <= 100]
     payout = payout_ratio(flows, ie.entries(facts, DIVIDENDS)[1])
     sc = scenarios(ttm_rev, shares_now, long["rev_cagr5"], history["margins"], pes,
                    json.loads(a.scenario) if a.scenario else None, payout)
@@ -401,15 +438,22 @@ def main(argv: list[str] | None = None) -> int:
     fwd = next((r.get("avg") for r in (exp.get("earnings_estimate") or []) if isinstance(r, dict)
                 and r.get("period") == "+1y"), None) if isinstance(exp.get("earnings_estimate"), list) else None
     gaap_eps = ttm_ni / shares_now if ttm_ni and shares_now else None
-    own_pe = history["pe_range"][1] if history["pe_range"] else None
+    if not fwd or not math.isfinite(fwd) or fwd <= 0 or not shares_now:
+        fwd = None
+    sc["payout_source"] += "。固定初始股数，返还率截断至 0–100%，未扣新发行，须核净稀释、再投资和零返还敏感性。"
+    for key, inputs in sc["inputs"].items():
+        if sc[key]:
+            no_payout = scenario_value(ttm_rev, inputs["growth"], inputs["margin"], inputs["exit_pe"], .09, shares_now)
+            sc[key]["r9_no_payout"] = no_payout
+            sc["payout_source"] += f" {key} 零返还 r9={no_payout:.2f}。"
     comps = {"next_fy_eps": fwd, "gaap_ttm_eps": gaap_eps,
              "adjusted_gap": fwd / gaap_eps if fwd and gaap_eps and gaap_eps > 0 else None,
-             "at_own_median_pe": fwd * own_pe if fwd and own_pe else None,
-             "at_peer_forward_pe": fwd * med["forwardPE"] if fwd and med.get("forwardPE") else None,
+             "at_own_median_pe": None,
+             "at_peer_forward_pe": fwd * med["forwardPE"] if fwd and (med.get("forwardPE") or 0) > 0 else None,
              "price_on_next_fy": price / fwd if fwd else None}
     made = datetime.now().astimezone()
     pack = {"ticker": t, "made": made.isoformat(timespec="seconds"), "price": round(price, 2), "price_source": src,
-            "peers": peer_rows, "peer_median": med, "self_snapshot": snapshot(yf, t), "history": history,
+            "peers": peer_rows, "peer_median": med, "self_snapshot": own, "audit": audit, "verified_shares": shares_now, "history": history,
             "expectations": exp, "comps": comps, "scenarios": sc, "timing": timing(closes, spy, price),
             "long": long, "knowledge": knowledge(MOVE_ENTRIES)}
     stamp = made.strftime("%Y-%m-%d_%H%M%S")

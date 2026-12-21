@@ -8,6 +8,7 @@ freshness checks.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -64,7 +65,7 @@ def us_equity_market_status(now: datetime | None = None) -> MarketStatus:
             market_time=label,
             market_date=market_day.isoformat(),
         )
-    if market_time < MARKET_CLOSE:
+    if market_time < (time(13) if us_equity_early_close(market_day) else MARKET_CLOSE):
         return MarketStatus(
             is_trading_day=True,
             is_open=True,
@@ -124,14 +125,15 @@ def next_us_equity_trading_day(day: date) -> date:
     return candidate
 
 
+@lru_cache(maxsize=128)
 def _us_equity_holidays_for_year(year: int) -> dict[date, str]:
     return {
-        _observed(date(year, 1, 1)): "New Year's Day",
+        (date(year, 1, 1) if date(year, 1, 1).weekday() == 5 else _observed(date(year, 1, 1))): "New Year's Day",
         _nth_weekday(year, 1, 0, 3): "Martin Luther King Jr. Day",
         _nth_weekday(year, 2, 0, 3): "Washington's Birthday",
         _easter_sunday(year) - timedelta(days=2): "Good Friday",
         _last_weekday(year, 5, 0): "Memorial Day",
-        _observed(date(year, 6, 19)): "Juneteenth National Independence Day",
+        **({_observed(date(year, 6, 19)): "Juneteenth National Independence Day"} if year >= 2022 else {}),
         _observed(date(year, 7, 4)): "Independence Day",
         _nth_weekday(year, 9, 0, 1): "Labor Day",
         _nth_weekday(year, 11, 3, 4): "Thanksgiving Day",

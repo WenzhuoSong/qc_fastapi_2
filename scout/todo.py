@@ -1,8 +1,8 @@
 """Today's to-do list and the daily candidates (user's request 2026-11-25: a stop signal went unnoticed among the
 pushes; the user wants about 30 minutes a day with Scout).
 
-To-do: at most TODO_MAX items that need the user's hand — a sell the plan calls for (with a button that drafts the
-sell at the open after the signal), a holding reporting within EARNINGS_DAYS, the satellite over its cap, the market
+To-do: all urgent actions, then up to TODO_MAX total items that need the user's hand — a sell the plan calls for (with a button to check
+the actual fill), a holding reporting within EARNINGS_DAYS, the satellite over its cap, the market
 filter turning off, today's candidates waiting for a decision. An item comes back every time the list is sent (after
 the close and before the open) until it is handled; "明天再提醒" hides it until the next market day.
 
@@ -59,23 +59,12 @@ async def set_state(key: str, status: str, until: date | None = None) -> None:
 
 async def items(today: date) -> list[dict]:
     """[{key, text, buttons: [(label, callback)]}], the most urgent first."""
-    from scout import market_filter, position_risk
-    from scout.telegram import next_step
+    from scout import execution, market_filter
 
-    out: list[tuple[int, dict]] = []
     held = await portfolio.trades(open_only=True)
-    for t in held:
-        m = portfolio.metrics(t)
-        step = next_step(t, m)
-        if not step.startswith("⚠️"):
-            continue
-        pl = t.get("plan") or {}
-        since = pl.get("stop_hit") or pl.get("filter_off") or "due"
-        sig = position_risk.adherence(t, [], today).get("signal")
-        waited = f"（已过 {sig['sessions']} 个交易日）" if sig else ""
-        key = f"sell:{t['id']}:{since}"
-        out.append((0, {"key": key, "text": f"{t['ticker']}：{step[2:].strip()}{waited}",
-                        "buttons": [(f"✅ 已卖出 {t['ticker']}", f"sd:{t['id']}"), ("⏸ 明天再提醒", f"tz:{key}")]}))
+    mf = await market_filter.current()
+    urgent = execution.actions(held, mf)
+    out = [(0, row) for row in urgent]
     if out:                            # a stop to act on: the user's own record of stop signals beside it
         from scout import behavior
 
@@ -103,7 +92,6 @@ async def items(today: date) -> list[dict]:
         out.append((1, {"key": "sat:over", "text": f"卫星仓占账户 {sat['pct'] * 100:.1f}%，超过你定的 {sat['cap_pct'] * 100:.0f}% 上限"
                                                    f"（超出约 ${sat['used'] - sat['cap']:,.0f}）：按计划不新买入个股，决定是否减仓",
                         "buttons": [("⏸ 明天再提醒", "tz:sat:over")]}))
-    mf = await market_filter.current()
     if mf and mf.get("off"):
         key = f"filter:{mf.get('since')}"
         out.append((1, {"key": key, "text": "大盘过滤处于避险：按计划不新买入；核心仓按规则卖出转现金",
@@ -114,8 +102,9 @@ async def items(today: date) -> list[dict]:
         out.append((3, {"key": f"cand:{today}", "text": f"{len(pending)} 个候选等你决定：{'、'.join(r['ticker'] for r in pending)}"
                                                          "（卡片在收盘汇总之后，点按钮即可）", "buttons": []}))
     states = await _states([x["key"] for _, x in out])
-    shown = [x for _, x in sorted(out, key=lambda kv: kv[0]) if visible(states.get(x["key"]), today)]
-    return shown[:TODO_MAX]
+    shown = [x for priority, x in sorted(out, key=lambda kv: kv[0]) if priority > 0
+             if visible(states.get(x["key"]), today)]
+    return urgent + shown[:max(0, TODO_MAX - len(urgent))]
 
 
 def render(rows: list[dict], today: date) -> tuple[str, dict | None]:
@@ -138,7 +127,8 @@ async def send(today: date | None = None) -> int:
     today = today or date.fromisoformat(us_equity_market_status().market_date)
     rows = await items(today)
     text, markup = render(rows, today)
-    await telegram.send(text, reply_markup=markup)
+    if not await telegram.send(text, reply_markup=markup):
+        raise RuntimeError("待办发送未确认")
     return len(rows)
 
 
@@ -153,27 +143,12 @@ async def snooze(key: str) -> str:
 
 
 async def sell_draft(trade_id: int) -> tuple[str, dict | None]:
-    """The sell the plan called for, drafted at the open of the session after the signal (confirm to record)."""
-    from scout import trade_intake
-
+    """Never assume a fill at the theoretical opening price."""
     t = next((x for x in await portfolio.trades(open_only=True) if x["id"] == trade_id), None)
     if not t:
         return "这笔持仓已经没有未卖出的股数了。", None
-    pl = t.get("plan") or {}
-    since = pl.get("stop_hit") or pl.get("filter_off")
-    bar = await db.fetch_one("SELECT date, open FROM scout.bars_daily WHERE ticker = :t AND date > :d ORDER BY date LIMIT 1",
-                             {"t": t["ticker"], "d": date.fromisoformat(since) if since else t["opened_on"]})
-    if not bar or not bar.get("open"):
-        return (f"信号后的交易日还没有开盘价。成交后直接发「卖了 {t['ticker']} 全部 成交价」记录。"), None
-    p = {"ticker": t["ticker"], "side": "sell", "price": round(float(bar["open"]), 2), "shares": None, "all_shares": True,
-         "date": bar["date"].isoformat(), "reason": "按计划：" + ("大盘过滤避险" if pl.get("filter_off") else "回落止损触发")}
-    checks = await trade_intake.sell_checks(p, bar["date"])
-    checks.append(f"价格按 {bar['date']} 开盘价 {p['price']:.2f} 记录；实际成交价不同的话点取消，"
-                  f"然后发「卖了 {t['ticker']} 全部 成交价 日期」")
-    row = await db.execute_returning(
-        "INSERT INTO scout.trade_drafts (raw, parsed, checks) VALUES (:r, CAST(:p AS JSONB), CAST(:c AS JSONB)) RETURNING id",
-        {"r": f"todo:sell:{trade_id}", "p": db.jsonb({**p, "day": bar["date"].isoformat()}), "c": db.jsonb(checks)})
-    return trade_intake.card(p, bar["date"], checks, []), trade_intake.keyboard(row["id"])
+    return (f"请核对券商实际成交及未成交订单。成交后发送「卖了 {t['ticker']} 股数 成交价 日期」，"
+            "部分成交只记实成交股数。点此按钮不会记录成交。"), None
 
 
 # ── candidates ──
@@ -198,10 +173,12 @@ async def blocked() -> str | None:
     from scout import market_filter
 
     mf = await market_filter.current()
-    if mf and mf.get("off"):
+    if not mf:
+        return "大盘过滤未知，暂停新买"
+    if mf.get("off"):
         return "大盘过滤处于避险，按你的计划不新买入，今天不出候选"
     sat = portfolio.satellite(await portfolio.get_settings())
-    if sat and sat["over"]:
+    if sat and sat["room"] <= 0:
         return f"卫星仓超过 {sat['cap_pct'] * 100:.0f}% 上限，按你的计划不新买入个股，今天不出候选"
     return None
 
@@ -242,8 +219,8 @@ async def card(c: dict, i: int, n: int) -> tuple[str, float | None]:
     settings = await portfolio.get_settings()
     feat = await db.fetch_one("SELECT payload FROM scout.features_daily WHERE ticker = :t ORDER BY date DESC LIMIT 1", {"t": t})
     vol = ((feat or {}).get("payload") or {}).get("vol_63")
-    sz = portfolio.size(last["close"], portfolio.holding_stop(last["close"]), settings, vol)
-    shares = (sz or {}).get("shares") or 1
+    sz = portfolio.size(last["close"], portfolio.holding_stop(last["close"]), settings, vol, ticker=t)
+    shares = (sz or {}).get("shares") or 0
     day = trade_intake.trade_day({"date": None}, date.fromisoformat(us_equity_market_status().market_date))
     # the share-count lines of the intake check assume a chosen size; here the size line below says it once
     checks = [x for x in await trade_intake.buy_checks({"ticker": t, "price": last["close"], "shares": shares}, day)

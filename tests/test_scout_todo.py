@@ -40,7 +40,7 @@ class RenderTests(unittest.TestCase):
 
 
 class ItemTests(unittest.IsolatedAsyncioTestCase):
-    async def test_a_sell_due_comes_first_and_a_handled_one_is_gone(self):
+    async def test_a_sell_due_comes_first_and_done_cannot_hide_open_shares(self):
         trade = {"id": 7, "ticker": "PBF", "opened_on": date(2026, 10, 1), "entry_price": 75.0, "shares": 300, "stop": 62.11,
                  "plan": {"policy": "trail20", "stop_hit": "2026-11-19"}}
         sat = {"used": 40000.0, "pct": 0.4, "cap_pct": 0.25, "cap": 25000.0, "room": 0.0, "over": True}
@@ -58,14 +58,14 @@ class ItemTests(unittest.IsolatedAsyncioTestCase):
              patch("scout.db.fetch_all", side_effect=fetch_all):
             rows = await todo.items(TODAY)
             self.assertEqual([r["key"] for r in rows], ["sell:7:2026-11-19", "sat:over"])
-            self.assertIn("（已过 4 个交易日）", rows[0]["text"])
+            self.assertIn("2026-11-20 09:30", rows[0]["text"])
             self.assertEqual(rows[0]["buttons"][0][1], "sd:7")
 
             async def handled(sql, params=None):
                 return [{"key": "sell:7:2026-11-19", "status": "done"}] if "todo_state" in sql else []
 
             with patch("scout.db.fetch_all", side_effect=handled):
-                self.assertEqual([r["key"] for r in await todo.items(TODAY)], ["sat:over"])
+                self.assertEqual([r["key"] for r in await todo.items(TODAY)], ["sell:7:2026-11-19", "sat:over"])
 
 
 class CandidateTests(unittest.TestCase):

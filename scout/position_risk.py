@@ -123,7 +123,7 @@ def _signals(t: dict) -> list[tuple[date, str, bool]]:
     period ended (hard); the time stop passed before target 1 (soft: the page says 'consider')."""
     plan = t.get("plan") or {}
     out = [(date.fromisoformat(plan[key]), text, True)
-           for key, text in (("stop_hit", "回落止损触发" if plan.get("policy") == "trail20" else "止损触发"),
+           for key, text in (("filter_off", "核心仓大盘过滤避险"), ("stop_hit", "回落止损触发" if plan.get("policy") == "trail20" else "止损触发"),
                              ("hold_limit_hit", "持有期满")) if plan.get(key)]
     if plan.get("time_stop_days") and t.get("opened_on"):
         d = _after_sessions(t["opened_on"], plan["time_stop_days"])
@@ -162,6 +162,10 @@ def adherence(t: dict, sells: list[dict], today: date) -> dict:
     if not t.get("closed_on") and hard:
         d, why, _ = hard[0]
         waited = sessions_since(d, today)
+        from scout.market_calendar import next_us_equity_trading_day
+        due = next_us_equity_trading_day(d)
+        out["pending"] = {"date": d, "due": due, "why": why, "sessions": waited,
+                          "text": f"{d} {why}，计划 {due} 09:30 美东卖出余仓，核对挂单和成交"}
         if waited > ADHERENCE_GRACE:
             out["signal"] = {"date": d, "why": why, "sessions": waited,
                              "text": f"{d:%m-%d} {why}，按计划应卖出全部，已过 {waited} 个交易日仍未记录卖出"}

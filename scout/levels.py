@@ -320,7 +320,7 @@ def manage_core(plan: dict, market: dict | None, asof: date) -> list[str]:
     if not market:
         return msgs
     if market["off"] and not plan.get("filter_off"):
-        plan["filter_off"] = asof.isoformat()
+        plan["filter_off"] = str(market.get("since") or market.get("month_end") or asof)
         msgs.append("大盘过滤转为避险（SPY 月末收盘低于 10 个月均值）：核心仓按规则下一个交易日开盘卖出、转现金，"
                     "过滤恢复后再买回")
     elif not market["off"] and plan.get("filter_off"):

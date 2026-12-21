@@ -61,7 +61,7 @@ def filed_market_cap(t: str, fin: dict, split_closes, splits: dict, pdate: date)
         return "no_snapshot_and_no_yahoo_split_history"
     series = split_closes[t].dropna()
     series = series[[d <= pdate for d in series.index]]
-    if series.empty or (pdate - series.index[-1]).days > 5:
+    if series.empty or series.index[-1] != pdate:
         return "no_snapshot_and_no_recent_split_only_close"
     n = shares(fin.get((t, "shares_diluted"), []), splits.get(t, []), pdate)
     if not n or n <= 0:
@@ -80,6 +80,8 @@ def filed_market_cap(t: str, fin: dict, split_closes, splits: dict, pdate: date)
     if not CHECK[0] <= n / implied <= CHECK[1]:
         return "no_snapshot_and_shares_disagree_with_ni_over_eps"
     split_close = float(series.iloc[-1])
+    if not math.isfinite(split_close) or split_close <= 0:
+        return "invalid_split_only_close"
     return split_close * n, {
         "market_cap_basis": "filed diluted shares (median of 3 periods, split-adjusted) x Yahoo split-only close",
         "split_only_close": round(split_close, 2), "split_only_close_date": str(series.index[-1]),
@@ -124,6 +126,8 @@ async def main(base_rate: float) -> None:
     data: dict = defaultdict(lambda: defaultdict(list))
     for r in rows:
         data[r["ticker"]][r["metric"]].append(r)
+    from scout.market_filter import completed
+    expected = completed()
     out = []
     excluded = {}
     for t in sorted(pool):
@@ -157,7 +161,10 @@ async def main(base_rate: float) -> None:
             excluded[t] = "fewer_than_24_aligned_consecutive_quarters"
             continue
         price, pdate = closes[t]
-        if not price or price <= 0 or (pdate - ends[-1]).days > FRESH["quarter"]:
+        if pdate != expected:
+            excluded[t] = "stale_or_unfinished_session"
+            continue
+        if not price or not math.isfinite(price) or price <= 0 or not 0 <= (pdate - ends[-1]).days <= FRESH["quarter"]:
             excluded[t] = "invalid_close_or_stale_financials"
             continue
         ni_hist = [trailing_at(by_end["net_income"], ends, 4 * y) for y in range(horizon + 1)]
@@ -171,6 +178,9 @@ async def main(base_rate: float) -> None:
             e0 = ends[-5 - 4 * y]
             if e1 in eq and e0 in eq and eq[e1] > 0 and eq[e0] > 0 and ni_hist[y] is not None:
                 roes.append(ni_hist[y] / ((eq[e1] + eq[e0]) / 2))
+        if not all(x is not None and math.isfinite(x) for x in ni_hist + rev_hist + roes):
+            excluded[t] = "nonfinite_financial_history"
+            continue
         if ni <= 0 or rev <= 0 or len(roes) < 3:
             excluded[t] = "nonpositive_earnings_or_revenue_or_insufficient_roe"
             continue
@@ -184,7 +194,7 @@ async def main(base_rate: float) -> None:
         if ocf is None or conversion is None:
             excluded[t] = "insufficient_cash_conversion_history"
             continue
-        if ocf <= 0 or conversion < 1:
+        if not all(map(math.isfinite, conv)) or ocf <= 0 or conversion < 1:
             excluded[t] = "weak_cash_conversion"
             continue
         ni_yoy = ni / ni_hist[1] - 1 if ni_hist[1] > 0 else None
@@ -193,8 +203,8 @@ async def main(base_rate: float) -> None:
             continue
         snapshot = next((row for row in ownership[t]
                          if 0 <= (pdate - row["asof"]).days <= SNAPSHOT_MAX_AGE_DAYS
-                         and (payload := row["payload"] or {}).get("sharesOutstanding", 0) > 0
-                         and payload.get("marketCap", 0) > 0
+                         and ((payload := row["payload"] or {}).get("sharesOutstanding") or 0) > 0
+                         and (payload.get("marketCap") or 0) > 0
                          and CHECK[0] <= price * payload["sharesOutstanding"] / payload["marketCap"] <= CHECK[1]), None)
         if snapshot is not None:
             mcap = price * snapshot["payload"]["sharesOutstanding"]
@@ -229,6 +239,18 @@ async def main(base_rate: float) -> None:
             excluded[t] = "no_comparable_earnings_growth_or_incomplete_model_grid"
             continue
         robust_gap = ni_cagr - max(scenarios)
+        fade = [ie.implied_equity_growth(x, roe, r, mcap, min(.15, roe)) for x in (ni, normal_ni) for r in rates]
+        flags = []
+        if any(x is None for x in fade):
+            flags.append("roe_fade_unresolved")
+        elif max(fade) >= ni_cagr:
+            flags.append("gap_lost_under_roe_fade")
+        if len(conv) < 5 or ocf < ni:
+            flags.append("incomplete_or_weak_current_conversion")
+        if ni_cagr > revenue_cagr + .05:
+            flags.append("earnings_outpace_revenue_by_over_5pp")
+        if robust_gap <= 0:
+            flags.append("no_positive_robust_gap")
         out.append({
             "ticker": t, "name": info.get(t, {}).get("name"), "sector": info.get(t, {}).get("sector"),
             "industry": info.get(t, {}).get("industry"), "close": price, "close_date": str(pdate),
@@ -237,7 +259,8 @@ async def main(base_rate: float) -> None:
             "g_required_normalized": normal_grid[1],
             "g_ttm_grid": ttm_grid, "g_normalized_grid": normal_grid,
             **basis,
-            "history_years": horizon,
+            "history_years": horizon, "review_flags": flags, "roe_fade_grid": fade,
+            "roe_fade_endpoint": min(.15, roe),
             "ni_cagr_10y": None if ni10 is None else round(ni10, 3),
             "ni_cagr_5y": None if cagr(ni_hist, 5) is None else round(cagr(ni_hist, 5), 3),
             "rev_cagr_10y": None if cagr(rev_hist, 10) is None else round(cagr(rev_hist, 10), 3),
@@ -251,9 +274,11 @@ async def main(base_rate: float) -> None:
             "robust_gap": robust_gap,
             "ttm_end": str(ends[-1]),
         })
-    out.sort(key=lambda x: (-x["history_years"], -x["robust_gap"]))
+    out.sort(key=lambda x: (-x["history_years"], bool(x["review_flags"]), -x["robust_gap"]))
     path = Path("journal/data") / f"implied_screen_{date.today()}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
+        "expected_session": str(expected), "review_counts": dict(Counter(f for row in out for f in row["review_flags"])),
         "r": base_rate, "rates": rates, "n": len(out), "pool": len(pool), "rows": out,
         "eligible_by_history_years": dict(Counter(row["history_years"] for row in out)),
         "market_cap_basis_counts": dict(Counter(row["market_cap_basis"] for row in out)),

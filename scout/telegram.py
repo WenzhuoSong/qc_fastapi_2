@@ -144,6 +144,8 @@ def plan_text(o: dict, settings: dict | None, mfilter: dict | None, usable: bool
         return None
     if not usable:
         return "按你的计划：这条规则没有通过检验，不按它买入"
+    if not mfilter and settings is not None:
+        return "大盘过滤未知，暂停新买，仅观察"
     if mfilter and mfilter.get("off"):
         return "按你的计划：大盘过滤为避险，不新买入"
     if settings is None:
@@ -152,7 +154,7 @@ def plan_text(o: dict, settings: dict | None, mfilter: dict | None, usable: bool
     if sat and sat["room"] <= 0:
         return f"按你的计划：卫星仓已到上限（{sat['pct'] * 100:.0f}% / {sat['cap_pct'] * 100:.0f}%），不新买个股"
     mid = (o["entry_lo"] + o["entry_hi"]) / 2
-    sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o)))
+    sz = portfolio.size_text(portfolio.size(mid, portfolio.holding_stop(mid), settings, portfolio.opp_vol(o), ticker=o.get("ticker")))
     return (f"按你的计划可以考虑：{sz}" if sz else "按你的计划可以考虑") + \
         "；买入后按持仓计划管理（回落 20% 止损，没有目标价），卡上的止损和目标只用于规则回放"
 
@@ -274,7 +276,9 @@ async def send(text: str, *, reply_markup: dict | None = None, chat_id: str | No
         if not data.get("ok") and "parse" in str(data.get("description", "")).lower():
             payload.pop("parse_mode")
             data = await _api("sendMessage", payload)
-        message_id = (data.get("result") or {}).get("message_id", message_id)
+        message_id = (data.get("result") or {}).get("message_id")
+        if not data.get("ok") or not message_id:
+            return None
     return message_id
 
 

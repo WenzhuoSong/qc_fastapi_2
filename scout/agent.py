@@ -21,10 +21,10 @@ SYSTEM_PROMPT = f"""你是 Scout，一位美股研究助理，服务于一位有
 你只能通过工具读取 Scout 数据库里的数据；Scout 从不下单，你也不下达买卖指令。
 
 关于 Scout 和这位用户（回答时以这些为前提）：
-- 账户分核心仓（指数，在 Scout 之外）和卫星仓（「我的交易」里记录的个股，上限为账户的一定比例）。
-- 持仓计划（2026-10-31 用户决定）：收盘低于买入以来最高收盘的 80% → 下一个交易日开盘卖出全部；不分批、不设目标、不设持有期限。
-- 大盘过滤：SPY 月末收盘低于 10 个月均值时为避险，避险期不新买入，已有持仓不因此卖出。
-- 仓位按 20% 止损和单笔风险计算，再受单只上限、波动上限和卫星仓剩余额度约束。
+- 账户分核心仓（SPY 等宽基，核对 Scout 与券商）和卫星仓（「我的交易」里记录的个股，上限为账户的一定比例）。
+- 卫星持仓计划（2026-10-31 用户决定）：收盘低于买入以来最高收盘的 80% → 下一个交易日开盘卖出全部；不分批、不设目标、不设持有期限。
+- 大盘过滤：SPY 月末收盘低于 10 个月均值时为避险，避险期不新买入，下一交易日开盘核心仓卖出转现金，卫星仓按原止损。恢复时核对买回。先查 get_todo，待执行置顶，挂单和成交须另核。
+- 卫星仓位按 20% 止损和单笔风险计算，再受单只上限、波动上限和卫星仓剩余额度约束。
 - 规则和选股方法都要过检验关（预登记、扣成本、相对同日其他股票、t ≥ 3、前后两半都为正）；知识库里"否定"的方法经检验无效，
   不能当作买入理由。机会卡来自规则，未通过检验的规则的卡片只作观察。
 - 同一细分行业亏损卖出后 10 个交易日内再买入，会被标记（冷却期）。
@@ -291,13 +291,16 @@ async def screen(sort_by: str, descending: bool = True, sector: str | None = Non
       '以及卫星仓占用、大盘过滤状态和账户风险设置',
       pages=('/', '/trades'))
 async def get_holdings() -> dict:
-    from scout import market_filter, portfolio, position_risk
+    from scout import execution, market_filter, portfolio
 
     settings = await portfolio.get_settings()
     rows = []
-    for t in await portfolio.trades(open_only=True):
+    open_rows = await portfolio.trades(open_only=True)
+    mf = await market_filter.current()
+    actions = execution.actions(open_rows, mf)
+    due = {a["id"]: a["text"] for a in actions if "id" in a}
+    for t in open_rows:
         m, pl = portfolio.metrics(t), t.get("plan") or {}
-        adh = position_risk.adherence(t, await portfolio.sells(t["id"]), date.today())
         thesis = pl.get("thesis") or {}
         rows.append({
             "代码": t["ticker"], "名称": t.get("name"), "行业": universe.SECTOR_ZH.get(t.get("sector"), t.get("sector")),
@@ -305,24 +308,23 @@ async def get_holdings() -> dict:
             "股数": f"{m['remaining']:g} / {t['shares']:g}", "最新收盘": f"{m['price']:.2f}" if m.get("price") else "—",
             "收盘日期": str(t.get("last_date")), "盈亏": _usd(m.get("pnl")), "盈亏幅度": _p(m.get("pnl_pct")),
             "系统止损": f"{t['stop']:.2f}" if t.get("stop") else "—", "止损依据": pl.get("stop_now_basis") or pl.get("stop_basis"),
-            "距止损": _p(m.get("to_stop")), "待执行的卖出信号": (adh.get("signal") or {}).get("text") or "无",
+            "距止损": _p(m.get("to_stop")), "待执行的卖出信号": due.get(t["id"], "无" if mf else "过滤待核实"),
             "买入时大盘避险": bool(pl.get("market_off_at_buy")),
             "同行业冷却期内买入": (pl.get("after_loss_same_industry") or {}).get("ticker"),
             "买入理由": thesis.get("reason") or t.get("note"), "证伪条件": thesis.get("falsification"),
             "来源": thesis.get("source")})
     sat = portfolio.satellite(settings)
     risk: dict = {}
-    open_rows = await portfolio.trades(open_only=True)
     if open_rows:
         hr = await portfolio.holdings_risk(open_rows, settings.get("account_size"))
         v = hr.get("vol") or {}
-        risk = {"组合年化波动": _usd(v.get("usd")), "一个月正常波动（1σ）": _usd(v.get("month_usd")),
+        risk = {"压力测试": hr.get("stress"), "组合年化波动": _usd(v.get("usd")), "一个月正常波动（1σ）": _usd(v.get("month_usd")),
                 "占账户（月）": f"{v['month_pct_account'] * 100:.1f}%" if v.get("month_pct_account") else "—",
                 "分散度": f"{v['diversification']:.2f}（1 = 完全不分散，越大分散越好）" if v.get("diversification") else "—",
                 "风险贡献": [f"{c['ticker']} {c['share'] * 100:.0f}%" for c in v.get("contrib") or []],
                 "风险档位": {tk: f"第 {t['tier']} 档（{t['label']}）" for tk, t in (hr.get("tiers") or {}).items() if t},
                 "说明": f"按最近 {v.get('sessions', 63)} 个交易日的收益和相关性计算"}
-    return {"持仓": rows, "组合风险": risk, "大盘过滤": market_filter.text(await market_filter.current()),
+    return {"执行核对": [a["text"] for a in actions], "持仓": rows, "组合风险": risk, "大盘过滤": market_filter.text(mf),
             "卫星仓": ({"市值": _usd(sat["used"]), "占账户": f"{sat['pct'] * 100:.1f}%", "上限": f"{sat['cap_pct'] * 100:.0f}%",
                       "剩余额度": _usd(sat["room"])} if sat else "未设置账户规模"),
             "账户设置": {"账户规模": _usd(settings.get("account_size")), "单笔风险": f"{settings['risk_pct'] * 100:.1f}%",
@@ -514,7 +516,8 @@ async def get_market_read() -> dict:
 async def get_my_rules() -> dict:
     from scout import my_rules
 
-    ov = await my_rules.overview(date.today())
+    from scout.market_calendar import us_equity_market_status
+    ov = await my_rules.overview(date.fromisoformat(us_equity_market_status().market_date))
     return {**ov, "说明": "规则是用户自己的；趋势仓位目标合计超过 100% 时，回测用了少量杠杆；Scout 不下单，四档是 2026-11-29 的整理"}
 
 
@@ -748,13 +751,25 @@ async def check_trade_idea(ticker: str, side: str, price: float | None = None, s
             return {"error": f"没有 {t} 的持仓"}
         p = {"ticker": t, "side": "sell", "price": px, "shares": shares, "all_shares": not shares}
         return {"代码": t, "说明": notes, "检查": await trade_intake.sell_checks(p, day)}
-    if not shares:
+    from scout import levels, market_filter
+    import math
+    mf = await market_filter.current()
+    if not mf or mf["off"]:
+        return {"代码": t, "说明": notes, "检查": [market_filter.text(mf), "暂停新买，不给仓位"]}
+    if not shares and levels.is_core(t):
+        room = portfolio.core_room(await portfolio.get_settings())
+        if room is None:
+            return {"代码": t, "检查": ["核心目标或账户数据不足，不给仓位"]}
+        shares = math.floor(room / px)
+        notes.append("按核心目标差额估算，须另核券商挂单、持仓及现金，差额不是买入信号")
+    elif not shares:
         settings = await portfolio.get_settings()
         f = await db.fetch_one("SELECT payload FROM scout.features_daily WHERE ticker = :t ORDER BY date DESC LIMIT 1", {"t": t})
-        sz = portfolio.size(px, portfolio.holding_stop(px), settings, ((f or {}).get("payload") or {}).get("vol_63")) or {}
+        sz = portfolio.size(px, portfolio.holding_stop(px), settings, ((f or {}).get("payload") or {}).get("vol_63"), ticker=t) or {}
         shares = sz.get("shares") or 0
-        notes.append(f"没给股数，按你的设置建议的 {shares:g} 股计算" if shares else "按你的设置建议股数为 0（额度或上限已用完），以下按 1 股计算")
-        shares = shares or 1
+        notes.append(f"按账户规则估算新增上限 {shares:g} 股，未扣券商挂单")
+    if not shares:
+        return {"代码": t, "说明": notes, "检查": ["额度不足或设置不全，不给新增股数"]}
     p = {"ticker": t, "side": "buy", "price": px, "shares": shares}
     return {"代码": t, "说明": notes, "检查": await trade_intake.buy_checks(p, day),
             "提示": "以上是对照用户自己规则的检查，数字由 Python 计算；结论由用户决定"}

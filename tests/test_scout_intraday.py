@@ -140,12 +140,11 @@ class FilterBarTests(unittest.TestCase):
     def test_month_end_bar_is_the_mean_of_the_previous_nine_month_ends(self):
         dates, closes = [], []
         for i, m in enumerate(range(1, 11)):            # month ends Jan .. Oct 2026, closes 100 .. 109
-            dates.append(date(2026, m, 28 if m == 2 else 27))
+            dates.append(market_filter.prior_end(date(2026, m + 1, 1)))
             closes.append(100.0 + i)
         dates.append(date(2026, 11, 3))
         closes.append(120.0)
-        with mock.patch.object(market_filter, "_month_end", lambda ds, t: ds[t].month != 11):
-            bar = market_filter.month_end_bar(dates, closes, date(2026, 11, 5))
+        bar = market_filter.month_end_bar(dates, closes, date(2026, 11, 5))
         self.assertAlmostEqual(bar, sum(range(101, 110)) / 9)          # Feb .. Oct
         c = bar - 0.01                                                 # a month-end close just below turns the filter off
         self.assertLess(c, (sum(range(101, 110)) + c) / 10)

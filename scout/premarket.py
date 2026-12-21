@@ -969,6 +969,11 @@ async def run(push: bool = True, force: bool = False) -> dict:
     session = date.fromisoformat(status.market_date)
     if not is_us_equity_trading_day(session) and not force:
         return {"skipped": status.reason}
+    if push:
+        from scout import execution
+        urgent = await execution.watchdog(session, "pre")
+        if any(v.startswith("failed") for v in urgent.values()):
+            logger.error("pre-open delivery failed: %s", urgent)
     done = await db.fetch_one("SELECT 1 AS x FROM scout.briefs WHERE kind = 'premarket' AND asof = :d", {"d": session})
     if done and not force:
         return {"skipped": "already generated", "session": session.isoformat()}

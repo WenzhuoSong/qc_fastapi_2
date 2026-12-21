@@ -119,19 +119,19 @@ async def buy_checks(p: dict, day: date) -> list[str]:
     f = (feat or {}).get("payload") or {}
     lines.append(f"持仓计划：初始止损 {stop:.2f}（成交价回落 20%），之后按买入以来最高收盘的 80% 只升不降；"
                  f"跌到止损约亏 ${shares * (price - stop):,.0f}")
-    sz = portfolio.size(price, stop, settings, f.get("vol_63"))
+    sz = portfolio.size(price, stop, settings, f.get("vol_63"), ticker=t)
     if sz and sz.get("configured"):
         lines.append(f"仓位：你买 {shares:g} 股（${shares * price:,.0f}，占账户 {shares * price / settings['account_size']:.1%}）；"
                      f"按你的设置建议约 {sz['shares']} 股"
                      + {"satellite": "（受卫星仓剩余额度限制）", "vol": "（受波动上限限制）", "position": "（受单只仓位上限限制）"}.get(sz["capped"], "")
-                     + ("，超出建议" if shares > sz["shares"] * 1.05 else ""))
+                     + ("，超出建议" if shares > sz["shares"] else ""))
     sat = portfolio.satellite(settings)
     if sat:
         after = sat["used"] + shares * price
         lines.append(f"卫星仓：买入后 ${after:,.0f}，占账户 {after / settings['account_size']:.1%}（上限 {sat['cap_pct']:.0%}）"
                      + ("，⚠️ 超过上限" if after > sat["cap"] else ""))
     mf = await market_filter.current()
-    lines.append("⚠️ 大盘过滤处于避险：按计划这段时间不新买入" if mf and mf["off"] else "大盘过滤：正常")
+    lines.append("⚠️ 大盘过滤未知，暂停新买" if not mf else "⚠️ 大盘过滤处于避险：按计划这段时间不新买入" if mf and mf["off"] else "大盘过滤：正常")
     tier = position_risk.tier(f.get("vol_63_pct"))
     if tier:
         lines.append(f"风险档位：第 {tier['tier']} 档（{tier['label']}）")
@@ -179,11 +179,15 @@ async def core_buy_checks(t: str, price: float, shares: float) -> list[str]:
 
     settings = await portfolio.get_settings()
     acct = settings.get("account_size")
-    held = portfolio.core_value(await portfolio.trades(open_only=True))
+    held = settings["core_used"] if "core_used" in settings else portfolio.core_value(await portfolio.trades(open_only=True))
     lines = [f"核心仓（宽基指数 ETF）：不设回落 20% 止损，不占卫星仓额度；规则是大盘过滤，避险时下一个交易日开盘卖出转现金",
              f"买入 ${shares * price:,.0f}" + (f"，买入后核心仓约 ${held + shares * price:,.0f}（占账户 {(held + shares * price) / acct:.1%}）" if acct else "")]
     mf = await market_filter.current()
-    lines.append("⚠️ 大盘过滤处于避险：按核心仓规则这段时间持有现金，不买入" if mf and mf["off"] else "大盘过滤：正常，核心仓规则允许持有")
+    lines.append("⚠️ 大盘过滤未知，暂停新买" if not mf else "⚠️ 大盘过滤处于避险：按核心仓规则这段时间持有现金，不买入" if mf and mf["off"] else "大盘过滤：正常，核心仓规则允许持有")
+    room = portfolio.core_room(settings)
+    if room is not None:
+        lines.append(f"核心仓目标差额约 ${room:,.0f}，未扣券商挂单，需核实可用现金" +
+                     ("，⚠️ 拟买金额超出差额" if shares * price > room else ""))
     return lines
 
 
@@ -231,11 +235,23 @@ async def sell_checks(p: dict, day: date) -> list[str]:
     pl = t.get("plan") or {}
     lines = [f"持仓：{t['opened_on']} 买入 {m['remaining']:g} 股 @ {t['entry_price']:.2f}，系统止损 {t['stop']:.2f}" if t.get("stop")
              else f"持仓：{t['opened_on']} 买入 {m['remaining']:g} 股 @ {t['entry_price']:.2f}"]
-    if pl.get("stop_hit") or sig:
+    from scout import levels, market_filter
+    if levels.is_core(t["ticker"]):
+        state = await market_filter.current()
+        if not state:
+            lines.append("⚠️ 待执行（有条件）：核对月末过滤和原卖出待办，暂无法判定")
+        elif state["off"]:
+            lines.append("按计划：核心仓避险，核对下一开盘卖出余仓及实际成交")
+        else:
+            lines.append("大盘过滤正常，核心规则未要求卖出")
+    elif pl.get("stop_hit") or sig:
         lines.append("按计划：回落止损已触发，这次卖出符合计划")
     else:
         lines.append("按计划：止损没有触发，计划要求继续持有；这次卖出会记为「提前离场」")
         lines += await _record("early_sell", day)
+    if len(held) > 1:
+        total = sum(portfolio.metrics(x)["remaining"] for x in held)
+        return [f"⚠️ 同代码 {len(held)} 笔，共余 {total:g} 股，逐笔核对触发、挂单和成交，勿将首笔当全部"] + lines[:1]
     n = m["remaining"] if p.get("all_shares") else p["shares"]
     lines.append(f"这次卖出 {n:g} 股 @ {p['price']:.2f}，相对成本 {p['price'] / t['entry_price'] - 1:+.1%}")
     return lines
@@ -286,6 +302,8 @@ async def handle(text: str) -> tuple[str, dict | None]:
     held = [x for x in await portfolio.trades(open_only=True) if x["ticker"] == p["ticker"]]
     held_shares = sum(portfolio.metrics(x)["remaining"] for x in held) if held else None
     issues = problems(p, (last or {}).get("close"), held_shares)
+    if p["side"] == "sell" and len(held) > 1:
+        issues.append("同代码多笔持仓。请按券商成交逐笔在「我的交易」对应持仓记录，避免错记批次")
     if not last and not issues:
         issues.append(f"{p['ticker']} 不在 Scout 的标的池（没有行情），可以先 /watch add {p['ticker']}")
     if issues:
@@ -314,6 +332,8 @@ async def decide(draft_id: int, ok: bool) -> str:
     p, day = d["parsed"], date.fromisoformat(d["parsed"]["day"])
     if p["side"] == "sell":
         held = [x for x in await portfolio.trades(open_only=True) if x["ticker"] == p["ticker"]]
+        if len(held) > 1:
+            return "同代码多笔持仓，请核对成交批次，在「我的交易」逐笔记录。"
         if not held:
             return f"没有 {esc(p['ticker'])} 的持仓记录。"
         t = min(held, key=lambda x: (x["opened_on"], x["id"]))

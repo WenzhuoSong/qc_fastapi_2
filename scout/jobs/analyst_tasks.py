@@ -51,9 +51,9 @@ def day_status(d: date, stamps: set[str]) -> dict[str, bool]:
     s = d.isoformat()
     intraday = JOURNAL / f"{s}-intraday.md"
     return {
-        "A 盘前": _has(JOURNAL / f"{s}-preopen.md"),
+        "A 盘前": _has(JOURNAL / f"{s}-preopen.md", r"^## (?:0?[0-8]:[0-5]\d|0?9:[0-2]\d)（纽约）(?:A )?盘前"),
         "B 盘中": _has(intraday, r"^## \d{1,2}:\d{2}（纽约）(B )?盘中"),
-        "C 盘后": _has(JOURNAL / f"{s}.md"),
+        "C 盘后": _has(JOURNAL / f"{s}.md", r"下个交易日待办"),
         "W 观察更新": s in stamps,
         "E 机会": _has(intraday, r"^## \d{1,2}:\d{2}（纽约）E "),
     }
@@ -62,8 +62,16 @@ def day_status(d: date, stamps: set[str]) -> dict[str, bool]:
 def weekend_status(sat: date) -> dict[str, bool]:
     """H on Saturday (Singapore), F holdings review on Sunday: named by their own date."""
     sun = sat + timedelta(days=1)
-    return {"H 周复盘": _has(JOURNAL / f"{sat.isoformat()}-weekly.md"),
-            "F 持仓复核": any(JOURNAL.glob(f"{sun.isoformat()}-*.md"))}
+    from scout.levels import is_core
+    snapshot = JOURNAL / "data" / f"weekly_{sat.isoformat()}.json"
+    try:
+        rows = json.loads(snapshot.read_text(encoding="utf-8"))["get_holdings"]["持仓"]
+        names = {r["代码"] for r in rows if not is_core(r["代码"])}
+        reviewed = all(_has(JOURNAL / f"{sun}-{name}.md", r"^## \d{1,2}:\d{2}（纽约）F ") for name in names)
+    except (OSError, KeyError, TypeError, ValueError):
+        reviewed = False
+    return {"H 周复盘": _has(JOURNAL / f"{sat.isoformat()}-weekly.md", "影子记录"),
+            "F 持仓复核": reviewed}
 
 
 def hook_summary(since: date) -> dict:
@@ -95,13 +103,17 @@ def report(today: date, days: int) -> tuple[str, list[str]]:
         missed += [f"{d} {k}" for k, v in st.items() if not v]
     sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if d + timedelta(days=(5 - d.weekday()) % 7) < today
                    and d + timedelta(days=(5 - d.weekday()) % 7) >= TRACKED_FROM["weekends"]})
+    weekend_count = 0
     for sat in sats:
         for k, v in weekend_status(sat).items():
+            if k.startswith("F") and sat + timedelta(days=1) >= today:
+                continue
+            weekend_count += 1
             lines.append(f"- {sat} 周末 {k}：{'✅' if v else '❌'}")
             if not v:
                 missed.append(f"{sat} {k}")
-    owed = len(trading) * 5 + len(sats) * 2
-    lines.append(f"\n完成 {owed - len(missed)} / {owed}（只看文件和印记是否存在，不判断质量）。")
+    owed = len(trading) * 5 + weekend_count
+    lines.append(f"\n完成 {owed - len(missed)} / {owed}（盘前按纽约开盘前标题，持仓按周六快照逐只核对卫星仓，缺快照按未核实计，不代表消息送达）。")
     h = hook_summary(min(trading) if trading else today)
     lines.append(f"检查钩子（同一时段）：最终回答 {h['answers']} 条，第一次就通过 {h['first_pass']} 条；结果计数 {h['outcomes']}")
     if h["rejections"]:

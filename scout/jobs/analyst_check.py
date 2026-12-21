@@ -352,11 +352,46 @@ def check_f(text: str, day: str) -> list[Item]:
     return out
 
 
+def execution_mode(text):
+    return re.findall(r"^交易类型[：:]\s*(核心买入|核心卖出|卫星卖出)\s*$", block(text, "判定", SECTIONS["G"]), re.M)
+
+
+def execution_checks(text, mode, verdict):
+    core = mode.startswith("核心")
+    buy = mode.endswith("买入")
+    keys = (["大盘过滤", "月末收盘", "核心目标"] if core else ["退出规则", "收盘触发"]) + [
+        "执行时点", "券商持仓", "未成交订单", "成交状态"]
+    if buy:
+        keys.append("美元可用现金")
+    check = block(text, "检查表", SECTIONS["G"])
+    size = block(text, "仓位与止损", SECTIONS["G"])
+    out = []
+    for key in keys:
+        matches = [ln for ln in check.splitlines() if key in ln and re.search("[✅❌⚠️❔]", ln)]
+        ok = len(matches) == 1 and sum(x in matches[0] for x in keys) == 1
+        if verdict == "符合计划" and key in keys[:keys.index("券商持仓")]:
+            ok = ok and "✅" in matches[0] and not re.search("待确认|未知|❔|❌", matches[0])
+        out.append(Item(f"执行核对：{key}", ok, "单独一行，标明核实状态与时间", excusable=False))
+    out.append(Item("执行核对：判定与标记一致", ("❌" in check) == (verdict == "不符合计划"), "检查硬规则", False))
+    if core:
+        out.append(Item("核心仓无个股止损", "不设回落止损" in size and not re.search(r"止损价[：:]\s*\$?\d", size),
+                        "写「不设回落止损」", False))
+    if verdict == "符合计划":
+        ok = plan_shares(size)[0] is not None if buy else bool(re.search(r"剩余股数[：:]\s*[\d,.]+\s*股", size))
+        out.append(Item("执行核对：数量", ok, "买入写计划仓位上限，卖出核对剩余股数", False))
+    else:
+        out.append(Item("未通过不报新增仓位", "计划仓位上限" not in size, "不推算买入股数", False))
+    return out
+
+
 def check_g(text: str, day: str) -> list[Item]:
     out = []
     verdict = block(text, "判定", SECTIONS["G"])
     v = next((x for x in ("不符合计划", "数据不足，暂无法判定", "计划未覆盖", "符合计划") if x in verdict), None)
     out.append(Item("判定是四种之一", v is not None, "符合计划 / 不符合计划 / 计划未覆盖 / 数据不足，暂无法判定"))
+    modes = execution_mode(text)
+    if modes:
+        return out + execution_checks(text, modes[0], v)
     checks = block(text, "检查表", SECTIONS["G"])
     lines = checks.splitlines()
     own = {x: next((i for i, ln in enumerate(lines) if x in ln and sum(y in ln for y in G_LINES) == 1), -1)
@@ -686,6 +721,14 @@ def check_quality(fmt: str, note: Path, text: str, run: str) -> list[Item]:
     valuation is the analyst's, its numbers are the tool's."""
     out = []
     key = quality_key(fmt, note, text)
+    if fmt == "G":
+        from scout.levels import is_core
+        modes = execution_mode(text)
+        if modes or is_core(key):
+            valid = len(modes) == 1 and bool(key) and is_core(key) == modes[0].startswith("核心")
+            return [Item("交易类型匹配标的", valid, "在判定段写明核心买入、核心卖出或卫星卖出", False),
+                    Item("执行依据", "规则依据" in block(text, "机会本身", SECTIONS["G"]),
+                         "机会本身写规则依据及执行风险", False)]
     if fmt == "E" and not key:
         return out                          # no stock lead (候选表：无, or a theme): nothing to value
     if key:
@@ -871,6 +914,8 @@ def gate(answer: str) -> str | None:
     its own checked note."""
     mentioned = [ln for ln in answer.splitlines() if "skill 核对" in ln]
     gates = list(GATE_LINE.finditer(answer))
+    if "⚠️ 待执行" in answer and not answer.lstrip().startswith("⚠️ 待执行"):
+        return "⚠️ 待执行（含有条件）必须在回答第一行"
     if "数据时间：" not in answer and not mentioned:
         return None
     if not gates:
@@ -903,6 +948,10 @@ def gate(answer: str) -> str | None:
             continue
         try:
             items = run(fmt, note, start, None, wrun if fmt == "W" else None)
+            if fmt != "W":
+                body = section(note.read_text(encoding="utf-8"), start)
+                if re.search(r"^⚠️ 待执行", body, re.M) and not answer.lstrip().startswith("⚠️ 待执行"):
+                    problems.append(f"{note}：回答遗漏首行待执行提醒")
         except SystemExit as exc:
             problems.append(f"{note}：{exc}")
             continue

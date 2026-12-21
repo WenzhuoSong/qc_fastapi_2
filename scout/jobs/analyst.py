@@ -18,7 +18,7 @@ import asyncio
 import json
 import sys
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 OUT = Path("journal/data")
@@ -29,7 +29,7 @@ PACKS = {
     "daily": (("get_todo", {}), ("get_my_rules", {}), ("get_holdings", {}), ("get_market_read", {}), ("get_market_memory", {}),
               ("get_sectors", {}), ("get_calendar", {}), ("get_prediction_markets", {}), ("get_briefs", {"kind": "b0_rank"}),
               ("get_briefs", {"kind": "eod"}), ("get_trade_journal", {"limit": 10})),
-    "weekly": (("get_my_rules", {}), ("get_holdings", {}), ("get_trade_journal", {"limit": 30}), ("get_market_memory", {}),
+    "weekly": (("get_todo", {}), ("get_my_rules", {}), ("get_holdings", {}), ("get_trade_journal", {"limit": 30}), ("get_market_memory", {}),
                ("get_sectors", {}), ("get_calendar", {}), ("get_scoreboard", {}), ("get_ledger", {}), ("get_research", {}),
                ("get_briefs", {"kind": "market_read"}), ("get_briefs", {"kind": "weekly"}), ("get_screens", {"screen_id": "board"}),
                ("get_strategy_view", {})),
@@ -67,7 +67,7 @@ async def run(pack: str, args: list[str]) -> Path:
         sizes.append(f"{label} {len(json.dumps(out[label], ensure_ascii=False, default=str)) // 1000}k {time.monotonic() - t0:.1f}s")
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"{pack}{'_' + args[0].upper() if pack in ('ticker',) else ''}_{date.today()}.json"
-    path.write_text(json.dumps({"pack": pack, "args": args, "made": str(date.today()), **out}, ensure_ascii=False, default=str, indent=1))
+    path.write_text(json.dumps({"pack": pack, "args": args, "made": datetime.now().astimezone().isoformat(timespec="seconds"), **out}, ensure_ascii=False, default=str, indent=1))
     print(path)
     print("\n".join(sizes))
     return path

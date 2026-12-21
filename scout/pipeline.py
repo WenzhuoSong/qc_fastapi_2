@@ -302,16 +302,16 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
         summary["propagation"] = f"failed: {type(exc).__name__}"
     mfilter = None
     try:                               # the user's market filter (no new buys while risk is off)
-        from scout import intraday, market_filter
+        from scout import execution, market_filter
 
         mfilter = await market_filter.current(asof)
         summary["market_filter"] = {"off": mfilter["off"], "since": str(mfilter["since"])} if mfilter else None
-        if push and mfilter and mfilter["changed_today"] and await intraday._claim(
-                [{"key": f"market_filter:{mfilter['since']}", "kind": "market_filter", "ticker": None, "payload": None}]):
-            await telegram.send(("🛑 " if mfilter["off"] else "🟢 ") + "<b>大盘过滤状态改变</b>\n"
-                                + telegram.esc(market_filter.text(mfilter))
-                                + ("\n按计划不新买入；已有持仓照常按回落 20% 管理，不因此卖出。" if mfilter["off"]
-                                   else "\n恢复正常：可以按计划新买入。"))
+        if push and mfilter and mfilter["changed_today"] and asof == market_filter.completed():
+            summary["filter_delivery"] = await execution.deliver(
+                f"market_filter:{mfilter['since']}:{int(mfilter['off'])}",
+                "⚠️ 大盘过滤变化：" + telegram.esc(market_filter.text(mfilter))
+                + ("\n暂停新买，下一交易日开盘核心仓卖出转现金，卫星仓各按原退出规则。"
+                   if mfilter["off"] else "\n恢复正常，下一交易日开盘核对核心仓买回、挂单和美元现金。"), "market_filter")
     except Exception as exc:
         logger.warning("market filter failed: %s", exc)
         summary["market_filter"] = f"failed: {type(exc).__name__}"
@@ -396,7 +396,9 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
     cards = [o for o in [await telegram.load_opportunity(i) for i in saved] if o]
     muted = [o for o in cards if o["primary_detector"] in quiet]
     scan = scan_lines(candidates, transitions, saved)
-    if mfilter and mfilter["off"]:
+    if not mfilter:
+        scan.append("大盘过滤未知，暂停新买，下面的机会卡只作观察。")
+    elif mfilter["off"]:
         scan.append("大盘过滤处于避险：下面的机会卡只作观察。")
     bet_line = opportunities.same_bet_summary(bets)
     if bet_line:
