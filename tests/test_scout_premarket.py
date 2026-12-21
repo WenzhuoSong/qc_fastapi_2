@@ -292,5 +292,8 @@ class RollFixTests(unittest.TestCase):
         row = premarket.quote_row("ES=F", "标普期货", out["ES=F"])
         self.assertIn("按 SPY 盘前", row["较前收"])
         self.assertIn("旧合约", row["说明"])
+        self.assertAlmostEqual(premarket.roll_fix({"ES=F": q(0.0267), "SPY": q(0.0051)}, date(2026, 12, 21))["ES=F"]["change"], 0.0051)
+        self.assertAlmostEqual(premarket.roll_fix({"ES=F": q(0.0267), "SPY": q(0.0051)}, date(2027, 1, 20))["ES=F"]["change"], 0.0267)
+        self.assertEqual(premarket.third_friday(2026, 12), date(2026, 12, 18))
         stale = premarket.roll_fix({"ES=F": q(0.0267), "SPY": q(0.0051, stale=True)})
         self.assertAlmostEqual(stale["ES=F"]["change"], 0.0267)

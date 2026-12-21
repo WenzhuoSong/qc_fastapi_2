@@ -8,7 +8,9 @@ each holding is from its four exits and raises the ones that fired:
 2. beyond take-profit: close above the bull value while history and peers also say expensive → sell;
 3. realised: close at or above the base value → revalue within REVALUE_SESSIONS sessions, else sell;
 4. unlikely: business tests missed at a report, or the deadline passed → sell.
-Exits 2–4 are the user's rule, not tested by Scout; every one is recorded so the plan can be judged later.
+Exits 2–4 are untested: until the user enables them (ENFORCE) they only ask for a review. A level fires only when
+the price comes up through it after the card took effect; a backfilled card never fires; every line carries the cost
+and P&L, and "止盈" is used only above cost (2026-12-21: DE, bought at 662, was told 超过止盈 at 622.73).
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from datetime import date
 from scout import db
 
 REVALUE_SESSIONS = 2
+ENFORCE = False     # exits 2–4 only ask for a review until the user confirms them (2026-12-22 review: they are untested)
 
 
 async def active() -> dict[str, dict]:
@@ -24,42 +27,56 @@ async def active() -> dict[str, dict]:
     return {r["ticker"]: r for r in rows}
 
 
-def first_at_or_above(closes: list[tuple[date, float]], level: float, since: date) -> date | None:
-    """The first session after the card was written whose close reached the level, in the run that is still on."""
-    first = None
-    for d, c in closes:
-        if d < since:
-            continue
+def crossed_up(closes: list[tuple[date, float]], level: float, since: date) -> tuple[str, date | None]:
+    """('below' | 'crossed' | 'already_above', first day of the current run at or above the level).
+    A level counts only when the price came up through it after the card took effect: a card whose first close
+    is already at or above the level says nothing new (2026-12-21: DE's backfilled card fired on its first day)."""
+    seen = [(d, c) for d, c in closes if d >= since]
+    if not seen:
+        return "below", None
+    run = None
+    for d, c in seen:
         if c >= level:
-            first = first or d
+            run = run or d
         else:
-            first = None
-    return first
+            run = None
+    if seen[0][1] >= level and all(c >= level for _, c in seen):
+        return "already_above", run
+    return ("crossed", run) if run else ("below", None)
 
 
-def exits(card: dict, close: float, today: date, hit_base_on: date | None, sessions_since_hit: int | None) -> list[dict]:
-    """Triggered exits 2–4 as {exit, text}; the stop stays with `execution`."""
-    t, out = card["ticker"], []
-    if close > card["bull"]:
-        if card.get("also_high"):
-            out.append({"exit": 2, "text": f"{t} 超过止盈：收盘 {close:.2f} 高于乐观价值 {card['bull']:.2f}，历史和同行也偏高 → 按方案卖出"})
-        else:
-            out.append({"exit": 3, "text": f"{t} 收盘 {close:.2f} 高于乐观价值 {card['bull']:.2f}，但论点卡记历史 / 同行不偏高 → 重新估值后决定（按出口 3 处理）"})
-    elif close >= card["base"]:
-        late = sessions_since_hit is not None and sessions_since_hit >= REVALUE_SESSIONS
-        out.append({"exit": 3, "text": f"{t} 已经兑现：收盘 {close:.2f} 达到基准价值 {card['base']:.2f}（{hit_base_on} 起）→ "
-                                       + ("已过 2 个交易日仍无新论点卡，按方案卖出" if late else "2 个交易日内重新估值；没有新证据就卖出")})
+def vs_cost(close: float, cost: float | None) -> str:
+    return f"成本 {cost:.2f}，{'浮盈' if close >= cost else '浮亏'} {(close / cost - 1) * 100:+.1f}%" if cost else "成本未知"
+
+
+def exits(card: dict, close: float, cost: float | None, today: date, closes: list[tuple[date, float]]) -> list[dict]:
+    """Exits 2–4 as {exit, text}; the stop stays with `execution`. A backfilled card never fires; with ENFORCE off
+    every exit asks for a review, never a sale. "止盈" only above cost."""
+    t, out, since = card["ticker"], [], card["written_on"]
+    act = "按方案卖出" if ENFORCE and not card.get("backfilled") else "复核（出口 2–4 尚未启用，不是卖出信号）"
+    money = vs_cost(close, cost)
+    for level, name in ((card["bull"], "乐观价值"), (card["base"], "基准价值")):
+        state, run = crossed_up(closes, level, since)
+        if state == "already_above":
+            out.append({"exit": 0, "text": f"{t} 论点卡不一致：写卡时股价已高于{name} {level:.2f}（{money}）→ 重做论点卡"})
+            break
+        if state == "crossed" and not card.get("backfilled"):
+            label = ("超过止盈" if cost and close > cost else "高于乐观价值") if name == "乐观价值" else "达到基准价值"
+            out.append({"exit": 2 if name == "乐观价值" else 3,
+                        "text": f"{t} {label}：收盘 {close:.2f} 自 {run} 起高于{name} {level:.2f}（{money}）→ {act}"})
+            break
     if card.get("kpi_failed"):
-        out.append({"exit": 4, "text": f"{t} 很难兑现：财报经营指标两项以上未达标 → 按方案卖出"})
+        out.append({"exit": 4, "text": f"{t} 很难兑现：财报经营指标两项以上未达标（{money}）→ {act}"})
     if card.get("deadline") and today > card["deadline"]:
-        out.append({"exit": 4, "text": f"{t} 很难兑现：论点期限 {card['deadline']} 已过 → 按方案卖出，除非新论点卡写明进展"})
+        out.append({"exit": 4, "text": f"{t} 论点期限 {card['deadline']} 已过（{money}）→ {act}"})
     return out
 
 
-def distance_line(card: dict | None, ticker: str, close: float, stop: float | None, earnings: date | None) -> str:
-    """One line per holding: how far each exit is."""
+def distance_line(card: dict | None, ticker: str, close: float, stop: float | None, earnings: date | None,
+                  cost: float | None = None) -> str:
+    """One line per holding: cost and P&L, then how far each exit is."""
     pct = lambda lvl: f"{(lvl / close - 1) * 100:+.1f}%"
-    parts = [f"{ticker} {close:.2f}"]
+    parts = [f"{ticker} {close:.2f}（{vs_cost(close, cost)}）"]
     if stop:
         parts.append(f"止损 {stop:.2f}（{pct(stop)}）")
     if card:
@@ -68,7 +85,7 @@ def distance_line(card: dict | None, ticker: str, close: float, stop: float | No
         if card.get("deadline"):
             parts.append(f"期限 {card['deadline']}")
     else:
-        parts.append("缺论点卡（按方案要补）")
+        parts.append("无论点卡")
     if earnings:
         parts.append(f"财报 {earnings:%m-%d}")
     return "｜".join(parts)
@@ -94,13 +111,12 @@ async def rows(held: list[dict], today: date) -> tuple[list[dict], list[dict]]:
         stop = t.get("stop")
         ev = await db.fetch_one("SELECT event_date FROM scout.market_events WHERE event_type = 'earnings' AND ticker = :t "
                                 "AND event_date >= :d ORDER BY event_date LIMIT 1", {"t": tk, "d": today})
-        info.append({"key": f"exits:{tk}:{today}", "text": distance_line(card, tk, close, stop, (ev or {}).get("event_date")),
+        cost = t.get("entry_price")
+        info.append({"key": f"exits:{tk}:{today}", "text": distance_line(card, tk, close, stop, (ev or {}).get("event_date"), cost),
                      "buttons": []})
         if not card:
             continue
-        hit = first_at_or_above(closes, card["base"], card["written_on"])
-        since = sum(1 for d, _ in closes if hit and d > hit) if hit else None
-        for e in exits(card, close, closes[-1][0], hit, since):
+        for e in exits(card, close, cost, closes[-1][0], closes):
             key = f"exit{e['exit']}:{tk}:{card['id']}"
             urgent.append({"key": key, "text": "⚠️ 个股出口：" + e["text"], "buttons": [("👌 已处理", f"td2:{key}")]})
     return urgent, info

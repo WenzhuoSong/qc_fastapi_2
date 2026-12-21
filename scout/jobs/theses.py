@@ -1,7 +1,9 @@
 """Thesis cards (plan 2026-12-21): `python -m scout.jobs.theses add '<json>' | kpi-fail TICKER | list`.
 
-add: {"ticker", "thesis", "bear", "base", "bull", "also_high", "kpis": [{name, threshold, check_on}], "deadline",
-"source", "backfilled", "written_on"}; an active card for the same stock is superseded (kept, never deleted).
+add: {"ticker", "thesis", "pack", "also_high", "kpis": [{name, threshold, check_on}], "deadline", "backfilled",
+"written_on"}; bear / base / bull are read from the valuation pack (`journal/data/valuation_<T>_*.json` made by
+`scout.jobs.valuation`, r 9 %), never typed: a pack without the structure check or flagged for captive finance is
+refused (value the parts first). An active card for the same stock is superseded (kept, never deleted).
 kpi-fail: a report missed two or more business tests → exit 4 fires on the next to-do list. Writes production
 when run there: only with the user's yes.
 """
@@ -17,16 +19,42 @@ from scout.jobs._run import run
 REQUIRED = ("ticker", "thesis", "base", "bull")
 
 
+def from_pack(card: dict) -> dict:
+    """Fill bear / base / bull and source from the pack (2026-12-21 review: hand-typed values became rules)."""
+    import hashlib
+    from pathlib import Path
+
+    path = Path(card["pack"])
+    raw = path.read_bytes()
+    pack = json.loads(raw)
+    if (pack.get("ticker") or "").upper() != card["ticker"]:
+        raise SystemExit(f"pack is for {pack.get('ticker')}, not {card['ticker']}")
+    if "structure" not in pack:
+        raise SystemExit("pack predates the captive-finance check: rerun scout.jobs.valuation")
+    if (pack.get("structure") or {}).get("captive_finance"):
+        raise SystemExit("captive finance: value the parts first; no card from consolidated scenarios")
+    sc = pack.get("scenarios") or {}
+    try:
+        vals = {k: round(float(sc[k]["r9"]), 2) for k in ("bear", "base", "bull")}
+    except (KeyError, TypeError):
+        raise SystemExit("pack has no bear / base / bull scenario values")
+    for k, v in vals.items():
+        if card.get(k) is not None and abs(float(card[k]) / v - 1) > 0.005:
+            raise SystemExit(f"{k} {card[k]} differs from the pack's {v}")
+    card.update(vals)
+    card["source"] = f"{path} sha256:{hashlib.sha256(raw).hexdigest()[:16]} scenarios:{sc.get('source', '默认')}"
+    return card
+
+
 def parse(raw: str) -> dict:
     card = json.loads(raw)
-    missing = [k for k in REQUIRED if card.get(k) in (None, "")]
+    missing = [k for k in ("ticker", "thesis", "pack") if card.get(k) in (None, "")]
     if missing:
         raise SystemExit(f"missing: {', '.join(missing)}")
     card["ticker"] = card["ticker"].upper()
-    if card.get("bear") is not None and not card["bear"] < card["base"] < card["bull"]:
+    card = from_pack(card)
+    if not card["bear"] < card["base"] < card["bull"]:
         raise SystemExit("values must rise: bear < base < bull")
-    if not card["base"] < card["bull"]:
-        raise SystemExit("values must rise: base < bull")
     return card
 
 

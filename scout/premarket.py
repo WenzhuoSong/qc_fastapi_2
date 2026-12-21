@@ -106,10 +106,30 @@ async def global_rows(session: date) -> list[dict]:
     return out
 
 
-def roll_fix(quotes: dict[str, dict]) -> dict[str, dict]:
-    """Replace a futures move that disagrees with its ETF's own pre-market move by more than ROLL_GAP (2026-12-21:
-    ES=F showed +2.67 % against SPY +0.51 % after the December roll) by the ETF's move, marked as such."""
+def third_friday(year: int, month: int) -> date:
+    d = date(year, month, 15)
+    return d + timedelta(days=(4 - d.weekday()) % 7)
+
+
+def in_roll_window(session: date) -> bool:
+    """CME equity index futures roll on the Monday before the quarterly expiry (third Friday of Mar / Jun / Sep /
+    Dec; cmegroup.com roll dates); data vendors may switch a few days earlier. Window: 10 days before the expiry to
+    7 days after it."""
+    for year in (session.year - 1, session.year, session.year + 1):
+        for month in (3, 6, 9, 12):
+            exp = third_friday(year, month)
+            if exp - timedelta(days=10) <= session <= exp + timedelta(days=7):
+                return True
+    return False
+
+
+def roll_fix(quotes: dict[str, dict], session: date | None = None) -> dict[str, dict]:
+    """In the roll window only, replace a futures move that disagrees with its ETF's own pre-market move by more
+    than ROLL_GAP (2026-12-21: ES=F showed +2.67 % against SPY +0.51 % after the December roll) by the ETF's move,
+    marked as such. Outside the window a gap is a real overnight move and stays."""
     out = dict(quotes)
+    if session is not None and not in_roll_window(session):
+        return out
     for fut, etf in ROLL_PROXY.items():
         f, e = quotes.get(fut), quotes.get(etf)
         if not f or not e or f["stale"] or e["stale"] or f["change"] is None or e["change"] is None:
@@ -510,7 +530,7 @@ async def build_pack(session: date, now: datetime | None = None) -> dict:
     reported, today, week = reported[:MAX_EARNINGS], today[:MAX_EARNINGS], week[:MAX_EARNINGS]
 
     shown = focus | {e["ticker"] for e in reported + today}
-    quotes = roll_fix(await latest_quotes([s for s, _ in OVERNIGHT] + list(ROLL_PROXY.values()) + sorted(shown), session))
+    quotes = roll_fix(await latest_quotes([s for s, _ in OVERNIGHT] + list(ROLL_PROXY.values()) + sorted(shown), session), session)
     names = {r["ticker"]: r["name"] for r in await db.fetch_all(
         "SELECT ticker, name FROM scout.instruments WHERE ticker = ANY(:t)", {"t": sorted(shown | {e['ticker'] for e in week})})}
     feats = {r["ticker"]: r["payload"] or {} for r in await db.fetch_all(

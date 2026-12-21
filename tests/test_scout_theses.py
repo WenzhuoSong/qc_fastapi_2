@@ -1,75 +1,108 @@
+import json
+import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, patch
 
 from scout import theses
 
-CARD = {"id": 3, "ticker": "ULTA", "written_on": date(2026, 12, 21), "bear": 457.0, "base": 701.0, "bull": 1073.0,
-        "also_high": False, "kpi_failed": False, "deadline": date(2027, 12, 31)}
-TODAY = date(2027, 1, 15)
+W = date(2027, 1, 4)
+CARD = {"id": 3, "ticker": "XYZ", "written_on": W, "bear": 80.0, "base": 120.0, "bull": 150.0,
+        "also_high": False, "kpi_failed": False, "deadline": date(2027, 12, 31), "backfilled": False}
+
+
+def series(*closes):
+    return [(W + timedelta(days=i), c) for i, c in enumerate(closes)]
 
 
 class ExitTests(unittest.TestCase):
-    def test_between_bear_and_base_fires_nothing(self):
-        self.assertEqual(theses.exits(CARD, 626.0, TODAY, None, None), [])
+    def test_de_case_never_says_take_profit_at_a_loss(self):
+        """2026-12-21: DE bought at 662, bull 532, close 622.73, card backfilled → no sell, no 止盈."""
+        de = dict(CARD, ticker="DE", bear=202.0, base=323.0, bull=532.0, backfilled=True, written_on=date(2026, 12, 21))
+        out = theses.exits(de, 622.73, 662.0, date(2026, 12, 22), [(date(2026, 12, 21), 622.73)])
+        self.assertEqual([e["exit"] for e in out], [0])
+        self.assertIn("论点卡不一致", out[0]["text"])
+        self.assertIn("浮亏 -5.9%", out[0]["text"])
+        self.assertNotIn("止盈", out[0]["text"])
+        self.assertNotIn("卖出", out[0]["text"])
 
-    def test_base_reached_asks_for_a_revaluation_then_a_sell(self):
-        first = theses.exits(CARD, 705.0, TODAY, date(2027, 1, 14), 1)
-        self.assertEqual([e["exit"] for e in first], [3])
-        self.assertIn("重新估值", first[0]["text"])
-        self.assertIn("按方案卖出", theses.exits(CARD, 705.0, TODAY, date(2027, 1, 12), 2)[0]["text"])
+    def test_only_an_upward_cross_after_the_card_counts(self):
+        self.assertEqual(theses.exits(CARD, 110.0, 100.0, W, series(100, 110)), [])
+        out = theses.exits(CARD, 125.0, 100.0, W, series(100, 118, 125))
+        self.assertEqual(out[0]["exit"], 3)
+        self.assertIn("复核", out[0]["text"])
+        self.assertNotIn("按方案卖出", out[0]["text"])            # exits 2–4 not enabled
 
-    def test_beyond_bull_sells_only_when_history_and_peers_agree(self):
-        self.assertEqual(theses.exits(CARD, 1100.0, TODAY, None, None)[0]["exit"], 3)
-        self.assertEqual(theses.exits(dict(CARD, also_high=True), 1100.0, TODAY, None, None)[0]["exit"], 2)
+    def test_take_profit_wording_only_above_cost(self):
+        above = theses.exits(CARD, 155.0, 100.0, W, series(140, 155))[0]["text"]
+        below = theses.exits(CARD, 155.0, 160.0, W, series(140, 155))[0]["text"]
+        self.assertIn("超过止盈", above)
+        self.assertIn("高于乐观价值", below)
+        self.assertNotIn("止盈", below)
+
+    def test_backfilled_cards_never_fire_a_level(self):
+        self.assertEqual(theses.exits(dict(CARD, backfilled=True), 155.0, 100.0, W, series(100, 155)), [])
+
+    def test_enabled_exits_sell(self):
+        with patch.object(theses, "ENFORCE", True):
+            self.assertIn("按方案卖出", theses.exits(CARD, 125.0, 100.0, W, series(100, 125))[0]["text"])
 
     def test_missed_business_tests_and_a_passed_deadline(self):
-        out = theses.exits(dict(CARD, kpi_failed=True, deadline=date(2027, 1, 1)), 600.0, TODAY, None, None)
+        out = theses.exits(dict(CARD, kpi_failed=True, deadline=date(2027, 1, 1)), 90.0, 100.0, date(2027, 1, 15), series(90))
         self.assertEqual([e["exit"] for e in out], [4, 4])
 
-    def test_first_close_at_base_counts_only_the_current_run(self):
-        closes = [(date(2027, 1, 4), 702.0), (date(2027, 1, 5), 690.0), (date(2027, 1, 6), 705.0), (date(2027, 1, 7), 710.0)]
-        self.assertEqual(theses.first_at_or_above(closes, 701.0, date(2027, 1, 1)), date(2027, 1, 6))
-        self.assertIsNone(theses.first_at_or_above(closes[:2], 701.0, date(2027, 1, 1)))
-        self.assertIsNone(theses.first_at_or_above(closes, 701.0, date(2027, 2, 1)))
-
-    def test_distance_line(self):
-        line = theses.distance_line(CARD, "ULTA", 626.09, 529.95, date(2027, 3, 5))
-        self.assertIn("止损 529.95（-15.4%）", line)
-        self.assertIn("基准 701.00（+12.0%）", line)
+    def test_distance_line_has_cost(self):
+        line = theses.distance_line(CARD, "XYZ", 110.0, 90.0, date(2027, 3, 5), 100.0)
+        self.assertIn("成本 100.00，浮盈 +10.0%", line)
+        self.assertIn("止损 90.00（-18.2%）", line)
         self.assertIn("财报 03-05", line)
-        self.assertIn("缺论点卡", theses.distance_line(None, "DE", 622.73, 520.0, None))
+        self.assertIn("无论点卡", theses.distance_line(None, "DE", 622.73, 531.1, None, 662.0))
 
 
 class RowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_core_is_skipped_and_a_fired_exit_has_a_button(self):
-        held = [{"ticker": "SPY", "stop": None}, {"ticker": "ULTA", "stop": 529.95}]
+    async def test_core_is_skipped(self):
+        held = [{"ticker": "SPY", "stop": None, "entry_price": 700.0}, {"ticker": "XYZ", "stop": 90.0, "entry_price": 100.0}]
 
         async def fetch_all(sql, params=None):
             if "stock_theses" in sql:
-                return [dict(CARD, also_high=True)]
-            return [{"date": TODAY, "close": 1100.0}]
+                return [CARD]
+            return [{"date": W + timedelta(days=1), "close": 125.0}, {"date": W, "close": 100.0}]
 
         with patch("scout.db.fetch_all", side_effect=fetch_all), \
              patch("scout.db.fetch_one", AsyncMock(return_value=None)), \
              patch("scout.portfolio.metrics", return_value={"remaining": 2}):
-            fired, info = await theses.rows(held, TODAY)
-        self.assertEqual([x["key"] for x in fired], ["exit2:ULTA:3"])
-        self.assertEqual(fired[0]["buttons"][0][1], "td2:exit2:ULTA:3")
+            fired, info = await theses.rows(held, W + timedelta(days=1))
+        self.assertEqual([x["key"] for x in fired], ["exit3:XYZ:3"])
         self.assertEqual(len(info), 1)
-        self.assertTrue(info[0]["text"].startswith("ULTA 1100.00"))
+        self.assertIn("成本 100.00", info[0]["text"])
 
 
-class ParseTests(unittest.TestCase):
-    def test_values_must_rise_and_fields_are_required(self):
+class PackTests(unittest.TestCase):
+    def pack(self, drop=(), **kw):
+        d = {"ticker": "XYZ", "structure": {"captive_finance": False},
+             "scenarios": {"source": "默认", "bear": {"r9": 80.0}, "base": {"r9": 120.0}, "bull": {"r9": 150.0}}}
+        d.update(kw)
+        for k in drop:
+            d.pop(k)
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump(d, f)
+        f.close()
+        return f.name
+
+    def test_values_come_from_the_pack(self):
         from scout.jobs import theses as job
 
-        ok = job.parse('{"ticker": "ulta", "thesis": "x", "bear": 457, "base": 701, "bull": 1073}')
-        self.assertEqual(ok["ticker"], "ULTA")
-        with self.assertRaises(SystemExit):
-            job.parse('{"ticker": "DE", "thesis": "x", "bear": 400, "base": 323, "bull": 532}')
-        with self.assertRaises(SystemExit):
-            job.parse('{"ticker": "DE", "base": 323, "bull": 532}')
+        card = job.parse(json.dumps({"ticker": "xyz", "thesis": "x", "pack": self.pack()}))
+        self.assertEqual((card["bear"], card["base"], card["bull"]), (80.0, 120.0, 150.0))
+        self.assertIn("sha256:", card["source"])
+        with self.assertRaises(SystemExit):        # typed value differing from the pack
+            job.parse(json.dumps({"ticker": "XYZ", "thesis": "x", "pack": self.pack(), "bull": 532}))
+        with self.assertRaises(SystemExit):        # captive finance
+            job.parse(json.dumps({"ticker": "XYZ", "thesis": "x", "pack": self.pack(structure={"captive_finance": True})}))
+        with self.assertRaises(SystemExit):        # pack without the structure check
+            job.parse(json.dumps({"ticker": "XYZ", "thesis": "x", "pack": self.pack(drop=("structure",))}))
+        with self.assertRaises(SystemExit):        # no pack
+            job.parse(json.dumps({"ticker": "XYZ", "thesis": "x"}))
 
 
 if __name__ == "__main__":
