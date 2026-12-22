@@ -9,10 +9,16 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
 .venv/bin/python -m scout.jobs.analyst_due last        # Scout unreachable: last known items, 执行状态未知
 ```
 
+- `last` (or a read that failed) freezes every share count, in the reminder and both calculators, new sessions included, until `analyst_due` has
+  read Scout again; fresh prices or a broker note do not lift it. The due items still come first, conditional, with the last read time. The
+  same holds for a read that started and never finished, and once the last read is over 60 minutes old: rerun `analyst_due` before giving a count. `last --view` only looks at the local record.
+
 - Items stay open across days until Scout's record shows no shares left or the rule changed. A push, a report, an old
   "done" click or a theoretical open price is not a fill.
 - Broker access is **not** connected for positions and orders. The evidence is what the user says the broker shows:
-  `analyst_due note --key <key> --filled <cumulative shares> --working <shares in orders now> --evidence "用户 22:10：…"`.
+  `analyst_due note --key <key> --filled <cumulative shares> --working <shares in orders now> --observed <time the broker's page was seen, with zone> --evidence "用户 22:10：…"`.
+  `--observed` decides how long the note counts, not when it is typed: `2026-12-22T22:10+08:00`; `now` only when the user has just looked. Time not
+  known → ask. An old look or a screenshot written down again stays as old as it was.
   A cancel is `--working 0`. A count entered wrong: the right one with `--correct` and the reason. Partial fills: only the uncovered rest is still due; working shares are never ordered twice.
   Always the **cumulative** fills since the trigger, whether or not Scout already has them.
 - One judgement (`analyst_due.decide`) stands behind the reminder and both calculators. 「待核，暂不给新增数量」 names the cause; say it
@@ -24,7 +30,7 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
   `analyst_spy restore` fixed from the broker's net value: 81.8 is 81, first order and last; broker fills = Scout's record), or the user explains the difference:
   `analyst_due note … --working 0 --settled`. Shares over the limit are a question for the user, never a reverse trade.
 - Broker fills above Scout's core: no new shares until the user confirms they are only not recorded in Scout yet (`note …
-  --scout-behind`, then the broker's count is used). Scout above the broker is never explained by that. Scout's account setting never closes it.
+  --scout-behind`, then the broker's count is used). That covers this one difference while Scout catches up; made up, wider or reversed → ask again. Scout above the broker is never explained by that. Scout's account setting never closes it.
 - 「核对核心仓，不是新的买回信号」: the core is empty but the latest month-end decision was not a recovery, or this recovery was
   already handled. It is a question about the record; no share count, not even Scout's estimate. Only when the user says the
   buy-back was never finished: `analyst_due confirm-restore --key <key> --evidence "用户 …"`.
@@ -34,8 +40,11 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
 - 「同一持仓还有…事项没核清」: a working order or an unrecorded fill of the other side, or of an earlier signal on the same shares.
   Settle that one first; no new shares before. 「现有挂单全部成交后，核心仓为 N 股」 is where the orders on record lead: too many
   → the surplus order is dealt with at the broker first.
+- 「计算时给的挂单数…还没核清」: `--working` differed from the ledger. Neither number counts, in any later command, until the broker is looked at
+  again and noted; never rerun with the old number to get a count. The other positions are not affected.
 - 「余仓待核」: Scout's holding and its sells did not agree while being read → rerun `analyst_due`; no share count until then.
-- 「订单状态待重新确认」: the note is from another day or from before the open → ask what the broker shows now.
+- 「订单状态待重新确认」: the note is from another day or from before the open, "nothing working" included → ask what the broker shows now. An order
+  line marked 历史记录 is what was true then.
 - A fill the user reported but Scout has not recorded shows 请补录 (Telegram: tell Scout about the sale).
 
 ## 2. Independent recomputation
@@ -54,7 +63,7 @@ series, no disagreement.
 ## 3. Quantity
 
 - **First record what the broker shows** (`analyst_due note`, same day, even when both are 0). Both quantity commands start
-  from that ledger; no note, a note from before the open with orders working, or a Scout record that does not fit it →
+  from that ledger; no note, a note from before the open once it has opened, or a Scout record that does not fit it →
   no number. Never add up shares by hand beside the tool.
 - Sell: `analyst_spy sell <T>` → shares held at the trigger − cumulative fills − working orders, after the trigger is recomputed:
   SPY needs a known filter, 一致 and the switch itself on that month end (前月正常 → 当月避险, on both series), a stock its own stop with the same first trigger day (SPY's data never holds it up).
@@ -88,7 +97,8 @@ stockanalysis.com (ticker, date and price on the page) as the second source and 
 open another page outside Yahoo and rerun `analyst_spy check --close <price> --source <url> --quote "<its own words with the
 date and the price>"` (also on `restore` and `sell`); the page is opened. Only three forms count: SPY's quote
 header, the day's row of a SPY history table (its Close column), or a plain "SPY closed at <price> on <day>". Expected, adjusted, denied,
-high, after-hours or another ticker's prices are refused. Prefer a history table; refused → look for another page, never reword the quote. Rerun without it once the file has the day.
+high, after-hours or another ticker's prices are refused, and so is a table whose title or edge does not show it is SPY's, or a page that gives two closes for the day. A verified price that
+differs from Yahoo's takes the count back until the two agree. Prefer a history table; refused → look for another page, never reword the quote. Rerun without it once the file has the day.
 Previously on, close strictly below the line → core to cash at the next open. Previously off, close at or above → restore check.
 Equal is on. No decision from an intraday or after-hours price.
 

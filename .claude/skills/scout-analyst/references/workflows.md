@@ -29,8 +29,8 @@ A / B / C / E 先列执行，再查 `get_entry_watch`。入区、今天到期、
 
 Before research, reconcile due actions against broker information available read-only. In C/H separate
 pre-open note timeliness (NY heading before 09:30), delivery receipt, missing execution and actual fills.
-H: after a fresh `analyst_due`, `.venv/bin/python -m scout.jobs.analyst_risk [--b0 <file the user supplied>]` gives exposure with
-SPY looked through (State Street holdings file), stress cases labelled 只含 Scout / Scout + B0; no B0 file or one valued at another New York session → say so, no combined case (`asof` = that session, or a time with its zone; a Singapore morning is the New York evening before). B0's net value
+H: after a fresh `analyst_due`, `.venv/bin/python -m scout.jobs.analyst_risk [--b0 <file the user supplied>]` gives exposure (「持仓状态：待核」 = an old snapshot, for looking back only: no satellite room from it) with
+SPY looked through (State Street holdings file), stress cases labelled 只含 Scout / Scout + B0; no B0 file or one valued at another New York session → say so, no combined case (`asof` = that session's date; a file with a time of day also needs `session`, the New York session whose closes it uses: ask the user, never infer it). B0's net value
 is unknown, so the combined loss is in dollars only; ETFs other than S&P 500 funds are not looked through.
 The weekend audit checks each satellite in Saturday's weekly snapshot. Include the Scout stress test
 (core −10%, satellites −20% together), missing prices, same-bet concentration and B0 overlap. State the
