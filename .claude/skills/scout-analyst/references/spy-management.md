@@ -15,13 +15,20 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
   `analyst_due note --key <key> --filled <cumulative shares> --working <shares in orders now> --evidence "用户 22:10：…"`.
   A cancel is `--working 0`. A count entered wrong: the right one with `--correct` and the reason. Partial fills: only the uncovered rest is still due; working shares are never ordered twice.
   Always the **cumulative** fills since the trigger, whether or not Scout already has them.
-- A restore stays open until the core is within one share of the target that `analyst_spy restore` fixed from the broker's net
-  value, or the user says it is finished: `analyst_due note … --working 0 --settled`. Scout's account setting never closes it.
+- One judgement (`analyst_due.decide`) stands behind the reminder and both calculators. 「待核，暂不给新增数量」 names the cause; say it
+  as printed and never add a share count or a sell / buy instruction from another place, Scout's push included.
+- A restore stays open until target, broker and Scout agree (within one share of the target that `analyst_spy restore` fixed from
+  the broker's net value; broker fills = Scout's record, in both directions), or the user explains the difference:
+  `analyst_due note … --working 0 --settled`. Scout's account setting never closes it.
 - 「核对核心仓，不是新的买回信号」: the core is empty but the latest month-end decision was not a recovery, or this recovery was
   already handled. It is a question about the record; no share count, not even Scout's estimate. Only when the user says the
   buy-back was never finished: `analyst_due confirm-restore --key <key> --evidence "用户 …"`.
 - 「信号已结束」: the filter turned again or the shares are gone, but an order or a fill on record is unaccounted for. No new
-  order for it; ask what the broker shows, note it, and it closes once broker and Scout agree. Never drop it as outdated.
+  order for it; ask what the broker shows, note it, and it closes once broker and Scout agree **and** the broker was looked at that day (an order may have been placed after the last
+  note). Never drop it as outdated.
+- 「同一持仓还有…事项没核清」: a working order or an unrecorded fill of the other side, or of an earlier signal on the same shares.
+  Settle that one first; no new shares before. 「现有挂单全部成交后，核心仓为 N 股」 is where the orders on record lead: too many
+  → the surplus order is dealt with at the broker first.
 - 「余仓待核」: Scout's holding and its sells did not agree while being read → rerun `analyst_due`; no share count until then.
 - 「订单状态待重新确认」: the note is from another day or from before the open → ask what the broker shows now.
 - A fill the user reported but Scout has not recorded shows 请补录 (Telegram: tell Scout about the sale).
@@ -45,13 +52,16 @@ series, no disagreement.
   from that ledger; no note, a note from before the open with orders working, or a Scout record that does not fit it →
   no number. Never add up shares by hand beside the tool.
 - Sell: `analyst_spy sell <T>` → shares held at the trigger − cumulative fills − working orders, after the trigger is recomputed:
-  SPY needs a known filter and 一致, a stock its own stop with the same first trigger day (SPY's data never holds it up).
+  SPY needs a known filter, 一致 and the switch itself on that month end (前月正常 → 当月避险, on both series), a stock its own stop with the same first trigger day (SPY's data never holds it up).
   Otherwise no new quantity: the ⚠️ line stays first, `Scout 记录持有` is what is recorded, not what to order.
 - Restore after risk off: `analyst_spy restore --net-value <USD> --cash <USD available> --working <SPY shares in buy
   orders>` with the broker's numbers from the user (`--cash-net-of-orders yes|no` when orders are working). Any unknown
   input, no open restore item, or a recomputation that is not 一致 → no number, 股数待核. Scout's own reminder shows an estimate from the account setting, marked 估算.
 - The first valid restore calculation fixes the target in shares; once shares are bought or working it stays. A net value that
   differs by a share or more gives no number: find out which is right, then `--retarget`.
+- A restore needs a recovery that happened: 前月避险 → 当月正常 on the item's own month end, on both series. Normal in both months, or an
+  unknown one, gives no number even when Scout lists a restore. The outcome is kept, so the reminder says the same.
+- Net value 0 is a figure not read, never a target; cash 0 is possible.
 - Drift from 75 / 25 alone never triggers a purchase.
 
 ## 4. Order type for "next open"
@@ -71,7 +81,8 @@ From 10 sessions before: C and A carry the distance to the line. On the last ses
 State Street's NAV file runs a session late, so on the decision evening the tool reads that day's close itself from
 stockanalysis.com (ticker, date and price on the page) as the second source and names it. If it could not, the result is 待核:
 open another page outside Yahoo and rerun `analyst_spy check --close <price> --source <url> --quote "<its own words with the
-date and the price>"` (also on `restore`); the page is opened and checked. Rerun without it once the file has the day.
+date and the price>"` (also on `restore` and `sell`); the page is opened, and the quote itself must hold SPY, that day, the word close
+and the price — not a high, an after-hours price, a previous close or a page where SPY stands somewhere else. Rerun without it once the file has the day.
 Previously on, close strictly below the line → core to cash at the next open. Previously off, close at or above → restore check.
 Equal is on. No decision from an intraday or after-hours price.
 
