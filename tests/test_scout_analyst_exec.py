@@ -428,6 +428,15 @@ class QuantityTests(Journal):
         self.assertNotIn("余量都已挂单", due.lines(due.open_items())[0])
         self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=ny(2026, 12, 22, 10, 0))["shares"])
 
+    def test_a_confirmed_close_fills_only_the_one_missing_nav_day(self):
+        d1, d2, d3 = date(2026, 12, 29), date(2026, 12, 30), date(2026, 12, 31)
+        closes = {d1: 730.0, d2: 731.0, d3: 732.0}
+        self.assertEqual(spy.with_close({d1: 730.1, d2: 731.1}, closes, d3, 732.0)[d3], 732.0)
+        self.assertEqual(spy.with_close({d1: 1.0, d3: 732.2}, closes, d3, 732.0)[d3], 732.2)      # the NAV itself wins
+        for navs, price in (({d1: 730.1, d2: 731.1}, 733.0), ({d1: 730.1}, 732.0), ({d2: 731.1}, float("nan"))):
+            with self.assertRaises(SystemExit):
+                spy.with_close(navs, closes, d3, price)
+
     def test_an_old_recovery_is_a_question_not_a_signal(self):
         key, s = "restore:2026-04-30", snap()
         s["due"] = execution.actions([], s["filter"], now=self.AT, settings=s["settings"])

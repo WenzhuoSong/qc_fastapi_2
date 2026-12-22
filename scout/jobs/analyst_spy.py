@@ -203,7 +203,8 @@ def compare(mine: dict, nav: dict | None, scout: dict, last: date) -> dict:
     elif not nav["known"]:
         why.append("发行方净值月末不完整")
     elif nav["decided_on"] != mine["decided_on"]:
-        why.append(f"发行方净值还没更新到 {mine['decided_on']}")
+        why.append(f"发行方净值还没更新到 {mine['decided_on']}（通常晚一个交易日）：在 Yahoo 以外的页面查到当天收盘价，"
+                   "用 check --close <价> --source <网址> 再跑")
     elif nav["off"] != mine["off"]:
         bad = True
         why.append("按发行方净值判定的状态相反")
@@ -362,7 +363,20 @@ def render(r: dict) -> list[str]:
     return out
 
 
-def check(snap: dict, at: datetime | None = None) -> dict:
+def with_close(navs: dict[date, float], closes: dict[date, float], last: date, close: float | None) -> dict[date, float]:
+    """State Street posts a day's NAV a session later (seen 2026-12-21), so on the decision evening its series lacks the
+    deciding day. A close of the latest session read on another publisher's page stands in for that one day; it must be
+    the same price as Yahoo's, or it is a conflict to settle, not a second source."""
+    if close is None or last in navs:
+        return navs
+    if not math.isfinite(close) or last not in closes or abs(close / closes[last] - 1) > 0.0002:
+        raise SystemExit(f"查证的收盘 {close} 与 Yahoo {last} 的 {closes.get(last)} 不同：先查清是哪一天、哪个口径")
+    if last != next_us_equity_trading_day(max(navs)):
+        raise SystemExit(f"净值停在 {max(navs)}，缺的不只是 {last} 一天：不能用一个收盘价补")
+    return {**navs, last: close}
+
+
+def check(snap: dict, at: datetime | None = None, close: float | None = None, source: str | None = None) -> dict:
     last = completed(at)
     closes, divs = yahoo("SPY", last - timedelta(days=420), last)
     gap = dividend_gap(divs, last)
@@ -373,6 +387,7 @@ def check(snap: dict, at: datetime | None = None) -> dict:
     nav = nav_error = None
     try:
         navs = {d: v for d, v in parse_nav(sheet(download("navhist-us-en-spy.xlsx"))).items() if d >= min(closes)}
+        navs = with_close(navs, closes, last, close)
         both = [d for d in navs if d in closes]
         far = [str(d) for d in both if abs(navs[d] / closes[d] - 1) > NAV_CLOSE]
         nav = evaluate(total_return(navs, {d: v for d, v in divs.items() if d in navs}), max(both)) if both else None
@@ -399,7 +414,7 @@ def check(snap: dict, at: datetime | None = None) -> dict:
     ends = month_ends(closes, last, MONTHS) or []
     tr = total_return(closes, divs)
     return {"made": rec.ny_now().isoformat(timespec="seconds"), "session": str(last), "mine": mine, "nav": nav,
-            "nav_error": nav_error, "compare": cmp, "satellites": sats, "scout": {k: snap.get(k) for k in ("made", "filter", "bar_next_month_end")},
+            "nav_error": nav_error, "confirmed_close": {"price": close, "source": source} if close is not None else None, "compare": cmp, "satellites": sats, "scout": {k: snap.get(k) for k in ("made", "filter", "bar_next_month_end")},
             "month_ends": [{"date": str(d), "close": closes[d], "total_return": tr[d]} for d in ends],
             "dividends": {str(d): v for d, v in divs.items()},
             "sources": ["Yahoo 未复权收盘与分红（yfinance）", SSGA + "navhist-us-en-spy.xlsx"],
@@ -411,13 +426,16 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check")
+    k = sub.add_parser("check")
     b = sub.add_parser("restore")
     b.add_argument("--net-value", type=float)
     b.add_argument("--cash", type=float, help="USD available")
     b.add_argument("--working", type=float, help="shares in working SPY buy orders (0 = none, checked)")
     b.add_argument("--cash-net-of-orders", choices=["yes", "no"])
     b.add_argument("--retarget", action="store_true", help="fix the target again from this net value and price")
+    for x in (k, b):
+        x.add_argument("--close", type=float, help="the latest session's close read outside Yahoo, while the NAV file lags")
+        x.add_argument("--source", help="the page it was read on")
     s = sub.add_parser("sell")
     s.add_argument("ticker")
     s.add_argument("--working", type=float, help="optional cross-check against the ledger")
@@ -432,7 +450,9 @@ def main(argv: list[str] | None = None) -> int:
         q = sell(snap, a.ticker, analyst_due.open_items(), a.working)
         print(json.dumps(q, ensure_ascii=False))
         return 0 if q["shares"] is not None else 2
-    r = check(snap)
+    if a.close is not None and not (a.source or "").startswith("http"):
+        raise SystemExit("--close 要带 --source <网址>")
+    r = check(snap, close=a.close, source=a.source)
     if a.cmd == "restore":
         item = next((x for x in analyst_due.open_items() if x["key"].startswith("restore:")), None)
         q = restore(r["mine"], snap, retarget=a.retarget, net_value=a.net_value, cash=a.cash, working=a.working, item=item,
