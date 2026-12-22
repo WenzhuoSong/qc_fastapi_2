@@ -84,9 +84,9 @@ def ledger() -> dict[str, dict]:
         elif e["op"] == "ended":
             it.update(ended=e["why"], core=e.get("core"), remaining=e.get("remaining", it.get("remaining")))
         elif e["op"] == "check":
-            it["check"] = {"ok": not e.get("why"), "why": e.get("why")}
+            it["check"] = {"ok": not e.get("why"), "why": e.get("why"), "ts": e["ts"]}
         elif e["op"] == "note":
-            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts")}
+            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "scout_behind")}
         elif e["op"] == "closed":
             it.update(closed=e["why"], settled=bool(e.get("settled")))
             for y in out.values():                    # an earlier signal's fills on the same lot are not this one's
@@ -141,22 +141,40 @@ def restore_complete(item: dict, snap: dict) -> bool:
 SAME = 0.01                                           # shares; fractional fills are typed rounded
 
 
+def whole(target: dict) -> int:
+    """The most whole shares the target allows: 81.8 is 81, for the first order and for every later comparison."""
+    return math.floor(target["shares"] + 1e-9)
+
+
+def mismatch(it: dict) -> str | None:
+    """Broker fills and Scout's core differ and nobody has said why. Fills Scout has not recorded yet are fine once
+    confirmed as just that (`note --scout-behind`); a difference of unknown origin carries no share count."""
+    o, core = it.get("order"), it.get("core") or 0
+    if not o or abs(core - o["filled"]) <= SAME or o["filled"] > core and o.get("scout_behind"):
+        return None
+    return (f"台账累计成交 {o['filled']:g} 股，Scout 记录 {core:g} 股，相差 {abs(core - o['filled']):g} 股：两边先对齐"
+            + ("；确认只是 Scout 还没补录，记录时加 --scout-behind" if o["filled"] > core else ""))
+
+
 def restore_gap(it: dict) -> str | None:
     """What still separates target, broker and Scout on a restore; None when all three agree."""
     t, o, core = it.get("target"), it.get("order"), it.get("core") or 0
     if not o:
         return "还没有券商记录"
     total = o["filled"] + o["working"]
-    if t and total - t["shares"] >= 1 - 1e-9:
-        return (f"成交加挂单 {total:g} 股，比核定目标 {t['shares']:g} 股多 {total - t['shares']:g} 股："
-                + ("先在券商核对并处理多出的挂单" if o["working"] else "先核对原因"))
-    if abs(core - o["filled"]) > SAME:
-        return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {core:g} 股，相差 {abs(core - o['filled']):g} 股：两边先对齐"
+    if t and total - whole(t) > SAME:
+        return (f"成交加挂单 {total:g} 股，比整股上限 {whole(t)} 股多 {total - whole(t):g} 股："
+                + ("先在券商核对并处理多出的挂单" if o["working"] else "人工核对原因，不自动反向卖出"))
+    why = mismatch(it)
+    if why:
+        return why
     if not t:
         return "目标股数还没按券商净值核定（analyst_spy restore）"
     if o["working"]:
         return f"还有 {o['working']:g} 股挂着"
-    return "买回还没到核定的目标" if t["shares"] - o["filled"] >= 1 - 1e-9 else None
+    if whole(t) - o["filled"] >= 1 - 1e-9:
+        return "买回还没到核定的目标"
+    return f"Scout 还有 {o['filled'] - core:g} 股没补录" if abs(core - o["filled"]) > SAME else None
 
 
 def loose(it: dict) -> str | None:
@@ -176,9 +194,9 @@ def loose(it: dict) -> str | None:
     seen = [it["origin"] - (it.get("remaining") or 0) if it.get("origin") is not None else 0.0] if sell else it.get("cores") or [0]
     if any(abs(x - o["filled"]) <= SAME for x in seen):
         # an order placed after the last note is on no record: only a full fill, or a look at the broker today, ends it
-        full = it["origin"] if sell else (it.get("target") or {}).get("shares")
+        full = it["origin"] if sell else whole(it["target"]) if it.get("target") else None
         noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY).date()
-        if full and full - o["filled"] < (SAME if sell else 1 - 1e-9) or noted == rec.ny_now().date():
+        if full and full - o["filled"] < SAME or noted == rec.ny_now().date():
             return None
         return f"券商记录停在 {noted:%m-%d}：再看一次有没有后来挂的单或成交，用 analyst_due note 记下"
     return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {seen[-1]:g} 股：两边先对齐"
@@ -344,58 +362,65 @@ def decide(it: dict, items: list[dict], at: datetime | None = None) -> dict:
         return out("record", it["block"])
     if not sell and not it["key"].startswith("restore:"):
         return out("ok")
-    why = it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else None)
+    why = it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else mismatch(it))
     if why:
         return out("hold", why)
-    chk = it.get("check")
-    if chk and not chk["ok"]:
+    chk, at = it.get("check"), at or rec.ny_now()
+    if chk and not chk["ok"]:                         # the latest outcome counts, whichever command produced it
         return out("hold", f"触发没有通过独立复算（{chk['why']}）")
+    # an agreement holds for the day it was reached: tomorrow's reminder comes before tomorrow's recomputation
+    checked = bool(chk) and datetime.fromisoformat(chk["ts"]).astimezone(rec.NY).date() == at.date()
+    todo = f"触发今天还没独立复算：先跑 analyst_spy {'sell ' + (it.get('ticker') or '') if sell else 'restore'}"
     if sell and it.get("remaining") is None:
         return out("hold", "余仓未知")
     if not o:
-        return out("orders", "成交状态未知：先核对券商，再决定是否下单")
-    old = stale(o, at or rec.ny_now())
+        return out("orders", "成交状态未知：先核对券商，再决定是否下单" + ("" if checked else f"；{todo}"))
+    old = stale(o, at)
     if old and (not sell or u["working"] or u["left"]):
         return out("orders", f"订单状态待重新确认：{old}，更新记录前不给数量")
-    if not chk and (not sell or u["left"]):
-        return out("unchecked", f"触发还没独立复算：先跑 analyst_spy {'sell ' + it['ticker'] if sell else 'restore'}，之前不给新增数量")
+    if not checked and (not sell or u["left"]):
+        return out("unchecked", todo)
     return out("ok")
 
 
 def headline(it: dict, d: dict) -> str:
-    """Scout's own sentence only while the trigger stands; otherwise the event, what is missing and what to check, with no
-    instruction to trade and no share count to act on (fourth audit 2026-12-22)."""
-    sell, day = it["key"].startswith("sell:"), it["key"].rsplit(":", 1)[-1]
+    """The first line alone must be safe to act on: the event, then either the one share count that is confirmed or what is
+    missing. Scout's own sentence, with its count of shares held, is never repeated (audits of 2026-12-22)."""
+    sell, day, text = it["key"].startswith("sell:"), it["key"].rsplit(":", 1)[-1], it.get("text") or ""
     name = f"{it.get('ticker') or 'SPY'} 卖出" if sell else "SPY 买回"
     if d["kind"] == "ended":
         return f"⚠️ 待执行（有条件）：{name}（{day}）的信号已结束（{it['ended']}），不再为它下新单。{d['why']}"
     if d["kind"] == "record":
         return f"⚠️ 待执行（有条件）：核对核心仓，不是新的买回信号。{d['why']}"
-    if d["kind"] == "hold":
-        plan = re.search(r"计划开盘 [^，。]*", it.get("text") or "")
-        return (f"⚠️ 待执行（有条件）：{name}事项（触发日 {day}{'，' + plan[0] if plan else ''}）待核，暂不给新增{'卖出' if sell else '买回'}数量。"
-                f"原因：{d['why']}。先核对券商持仓和挂单")
-    if it["key"].startswith("restore:") and (it.get("review") or it.get("target") or it.get("order")):
+    if not sell and not it["key"].startswith("restore:"):
+        return text or f"⚠️ 待执行（有条件）：{it['key']}"
+    plan = re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d 美东[^。]*", text)
+    why = re.search(r"\d{4}-\d\d-\d\d ([^，。]*)，卖出记录", text)
+    what = f"（触发日 {day}{'，' + why[1] if why else ''}）"
+    when = (f"。计划开盘 {plan[0]}" if plan else "") + (f"。{how[0]}" if (how := re.search(r"要按计划的开盘价成交[^。]*", text)) else "")
+    if d["kind"] in ("hold", "orders", "unchecked"):
+        sure = sell and d["kind"] == "orders" and "独立复算" not in d["why"]
+        held = f"。Scout 记录余仓 {it['remaining']:g} 股，不是下单数量" if sell and d["kind"] != "hold" and it.get("remaining") else ""
+        return (f"⚠️ 待执行{'' if sure else '（有条件）'}：{name}{what}待核，暂不给新增{'卖出' if sell else '买回'}数量。原因：{d['why']}"
+                + ("。先核对券商持仓和挂单" if d["kind"] == "hold" else "") + when + held)
+    if not sell:
         t, gap = it.get("target"), restore_gap(it)
         return (f"⚠️ 待执行（有条件）：{day} 过滤恢复后的 SPY 买回还没结案。Scout 记录核心 {it.get('core') or 0:g} 股，"
-                + (f"核定目标 {t['shares']:g} 股" if t else "目标股数还没按券商净值核定") + (f"；{gap}" if gap and it.get("order") else "")
-                + "。还差多少用 analyst_spy restore 算")
-    return it.get("text") or f"⚠️ 待执行（有条件）：{it['key']}"
+                + (f"核定目标 {whole(t)} 股（理论 {t['shares']:.2f}）" if t else "目标股数还没按券商净值核定") + (f"；{gap}" if gap else "")
+                + ("。还差多少用 analyst_spy restore 算" + when if not t or whole(t) - (it["order"]["filled"] + it["order"]["working"]) >= 1 - 1e-9 else ""))
+    if d["left"]:
+        return f"⚠️ 待执行：{name}，还有 {d['left']:g} 股没有挂单{what}{when}"
+    return f"⚠️ 待执行：{name}{what}，" + ("余量都已挂单，核对成交，不要重复下单" if it["order"]["working"] else "已报成交，Scout 还没记录，请补录卖出")
 
 
 def lines(items: list[dict]) -> list[str]:
     out = []
     for it in sorted(items, key=lambda x: (not x["key"].startswith("sell:"), x["first_seen"])):
         d, o = decide(it, items), it.get("order")
-        text, sell = headline(it, d), it["key"].startswith("sell:")
+        text = headline(it, d)
         if o:
             text += f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
-        if d["kind"] in ("orders", "unchecked"):
-            text += f"{'；' if o else '。'}{d['why']}"
-        elif d["kind"] == "ok" and sell:
-            text += (f"；还有 {d['left']:g} 股没有挂单" if d["left"] else "；余量都已挂单，核对成交，不要重复下单" if o["working"]
-                     else "；已报成交，Scout 还没记录，请补录卖出")
-        elif it.get("review") and not sell and not it["key"].startswith("restore:"):
+        if it.get("review") and not it["key"].startswith(("sell:", "restore:")):
             text += f"（{it['review']}，仍需核对）"
         if o and o["working"] and is_core_item(it):
             text += (f"；现有挂单全部成交后，核心仓为 {d['after']:g} 股" if d["after"] is not None else "；现有挂单全部成交后的核心仓：待核")
@@ -403,7 +428,8 @@ def lines(items: list[dict]) -> list[str]:
     return out
 
 
-def add_note(key: str, filled: float, working: float, evidence: str, settled: bool = False, correct: bool = False) -> None:
+def add_note(key: str, filled: float, working: float, evidence: str, settled: bool = False, correct: bool = False,
+             scout_behind: bool = False) -> None:
     if not evidence.strip():
         raise SystemExit("--evidence：写明依据（用户原话和时间，或券商页面的时间）")
     if not all(math.isfinite(x) and x >= 0 for x in (filled, working)):
@@ -420,7 +446,7 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         if settled and (working or not it.get("ended") and (key.startswith(("sell:", "filter:")) or key.startswith("restore:") and not it.get("review"))):
             raise SystemExit("不能结清：还有挂单，或 Scout 还没有这笔成交（先补录；卖出以 Scout 持仓记录为准）")
         append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip(),
-                **({"corrects": prev["filled"]} if correct and prev else {})})
+                **({"corrects": prev["filled"]} if correct and prev else {}), **({"scout_behind": True} if scout_behind else {})})
         if settled:
             append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
         elif it.get("ended") and not loose(ledger()[key]):
@@ -443,7 +469,9 @@ def set_check(key: str, why: str | None) -> None:
     calculator says."""
     with rec.locked():
         it = ledger().get(key)
-        if it and not it["closed"] and it.get("check") != {"ok": not why, "why": why}:
+        old = (it or {}).get("check") or {}
+        same = old and old["why"] == why and old["ts"][:10] == rec.ny_now().isoformat()[:10]
+        if it and not it["closed"] and not same:
             append({"op": "check", "key": key, "why": why})
 
 
@@ -552,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--working", type=float, required=True, help="shares in working orders now (0 after a cancel)")
     n.add_argument("--evidence", required=True)
     n.add_argument("--settled", action="store_true", help="close a reconcile or partly recorded restore item after checking")
+    n.add_argument("--scout-behind", action="store_true", help="restore: fills beyond Scout's record are confirmed, only not recorded there yet")
     n.add_argument("--correct", action="store_true", help="the last cumulative count was entered wrong; the evidence says why")
     c = sub.add_parser("confirm-restore", help="the user confirmed that an old restore was never finished")
     c.add_argument("--key", required=True)
@@ -564,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "last":
         return show_last()
     if a.cmd == "note":
-        add_note(a.key, a.filled, a.working, a.evidence, a.settled, a.correct)
+        add_note(a.key, a.filled, a.working, a.evidence, a.settled, a.correct, a.scout_behind)
         show(open_items())
         return 0
     return asyncio.run(check())
