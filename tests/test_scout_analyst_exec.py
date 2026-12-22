@@ -1,6 +1,7 @@
 """plan_claude_analyst_v1 acceptance: P0.1 (due items, resumed runs), P0.2 (SPY and stops), P1.1 quotes, P2 exposure."""
 import io
 import json
+import os
 import tempfile
 import unittest
 import zipfile
@@ -70,6 +71,7 @@ class DueTests(Journal):
 
     def test_working_order_partial_fill_cancel_and_new_order(self):
         due.merge(snap([holding()], [sale()]))
+        due.set_check(self.KEY, None)
         due.add_note(self.KEY, 0, 10, "用户 09:10 说已挂单")
         self.assertIn("不要重复下单", due.lines(due.open_items())[0])
         due.add_note(self.KEY, 4, 6, "用户：成交 4 股")
@@ -96,7 +98,7 @@ class DueTests(Journal):
         due.merge(snap([holding()], [sale()]))
         left = due.merge(snap([holding()]))
         self.assertEqual(len(left), 1)
-        self.assertIn("仍需核对", due.lines(left)[0])
+        self.assertIn("Scout 不再列出", due.lines(left)[0])
 
     def test_a_partial_restore_stays_open_until_the_target(self):
         key = "restore:2026-12-21"
@@ -119,7 +121,7 @@ class DueTests(Journal):
         self.assertIn("还没到核定的目标", due.merge(full)[0]["review"])
         due.set_target(key, 75.0, 10000.0, 100.0)
         due.add_note(key, 70, 0, "用户：上次记错", correct=True)
-        self.assertIn("累计成交只有 70 股", due.merge(full)[0]["review"])      # the two records must agree
+        self.assertIn("相差 5 股", due.merge(full)[0]["review"])      # the two records must agree
         due.add_note(key, 75, 0, "用户：全部成交")
         self.assertEqual(due.merge(full), [])
         gone = due.merge(snap(rows=[row], since="2026-12-21"))[0]              # the record disappears afterwards
@@ -143,7 +145,7 @@ class DueTests(Journal):
         """The signal is over, an order placed on it may not be."""
         due.merge(self.core_sale())
         on = snap([holding(13, "SPY", True, 15.0)])
-        self.assertIn("没有券商记录", due.merge(on)[0]["pending"])
+        self.assertIn("没有券商记录", due.loose(due.merge(on)[0]))
         due.add_note(self.CORE, 0, 5, "用户：还挂 5 股")
         line = due.lines(due.merge(on))[0]
         self.assertIn("信号已结束", line)
@@ -155,7 +157,7 @@ class DueTests(Journal):
     def test_a_working_sale_survives_the_position(self):
         due.merge(snap([holding()], [sale()]))
         due.add_note(self.KEY, 4, 6, "用户：成交 4，挂 6")
-        self.assertIn("6 股卖单挂着", due.merge(snap())[0]["pending"])
+        self.assertIn("6 股卖单挂着", due.loose(due.merge(snap())[0]))
         due.add_note(self.KEY, 10, 0, "用户：全部成交")
         self.assertEqual(due.merge(snap()), [])
 
@@ -165,11 +167,11 @@ class DueTests(Journal):
         due.merge(snap(rows=[row], since="2026-12-21"))
         due.add_note(key, 0, 20, "用户：挂 20")
         item = due.merge(off)[0]
-        self.assertIn("20 股买单挂着", item["pending"])
+        self.assertIn("20 股买单挂着", due.loose(item))
         self.assertIsNone(spy.restore({"known": True, "off": False}, snap(since="2026-12-21"), net_value=1e4, cash=1e4, working=20,
                                       price=100.0, verdict="一致", item=item)["shares"])
         due.add_note(key, 20, 0, "用户：成交 20")                   # bought, not in Scout: nobody would sell it
-        self.assertIn("两边先对齐", due.merge(off)[0]["pending"])
+        self.assertIn("两边先对齐", due.loose(due.merge(off)[0]))
         self.assertEqual(due.merge(snap([holding(13, "SPY", True, 20.0)], off=True, since="2027-01-29")), [])
 
     def test_the_partial_restore_reminder_describes_the_present(self):
@@ -293,6 +295,22 @@ class RunTests(Journal):
         early = ny(2027, 1, 8, 18, 5)                                    # C itself is running: C, W and E are not due yet
         missed = [m for m in tasks.report(early.date(), 5, early)[1] if m.startswith("2027-01-08")]
         self.assertEqual(missed, ["2027-01-08 A 盘前"])
+
+    def test_slots_follow_singapore_through_holidays_and_daylight_saving(self):
+        """Fourth audit 2026-12-22: with Friday closed, Saturday's scan was called missed on Friday morning."""
+        sg = lambda *a: datetime(*a, tzinfo=tasks.SGT)
+        thu, summer = date(2026, 12, 24), date(2027, 7, 9)                 # early close before a holiday; daylight time
+        for task, d, before, after in (("E 机会", thu, sg(2026, 12, 26, 9, 30), sg(2026, 12, 26, 10, 1)),
+                                       ("C 盘后", thu, sg(2026, 12, 25, 8, 0), sg(2026, 12, 25, 9, 1)),
+                                       ("E 机会", summer, sg(2027, 7, 10, 9, 30), sg(2027, 7, 10, 10, 1)),
+                                       ("C 盘后", summer, sg(2027, 7, 10, 8, 0), sg(2027, 7, 10, 9, 1)),
+                                       ("A 盘前", summer, sg(2027, 7, 9, 21, 29), sg(2027, 7, 9, 21, 31))):
+            with self.subTest(task=task, d=d):
+                self.assertEqual((tasks.pending(task, d, before), tasks.pending(task, d, after)), (True, False))
+        at = sg(2026, 12, 25, 10, 30).astimezone(NY)
+        text, missed = tasks.report(at.date(), 5, at)
+        self.assertNotIn("2026-12-24 E 机会", missed)
+        self.assertIn("待跑", text)
 
     def test_paused_and_weekly_tasks_are_not_missed(self):
         self.assertFalse(tasks.owed("B 盘中", date(2026, 12, 22)))
@@ -435,6 +453,7 @@ class SnapshotTests(Journal, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(spy.sell(s, "SPY", due.open_items(), at=at)["shares"])
         s = await self.read([(4, 4)])                                         # and nothing wrong stayed in the ledger
         due.merge(s)
+        due.set_check(key, None)
         self.assertEqual(spy.sell(s, "SPY", due.open_items(), at=at)["shares"], 4)
 
 
@@ -462,8 +481,14 @@ class SellGateTests(Journal):
         self.assertEqual((code, q["shares"], q["Scout 记录持有"]), (2, None, 15))
         self.assertIsNone(self.cli({**s, "filter": {**s["filter"], "since": "2026-11-30"}}, check=no)[1]["shares"])
         for verdict, want in (("待核", None), ("不一致", None), ("一致", 15)):
-            r = mock.Mock(return_value={"compare": {"verdict": verdict, "why": ["x"]}})
+            m = {"known": True, "decided_on": "2026-12-21", "off": True, "was_off": False}
+            r = mock.Mock(return_value={"compare": {"verdict": verdict, "why": ["x"]}, "mine": m, "nav": m})
             self.assertEqual(self.cli(s, check=r)[1]["shares"], want)
+            line = due.lines(due.open_items())[0]                         # the reminder says what the calculator says
+            self.assertEqual("还有 15 股没有挂单" in line, want == 15)
+            self.assertEqual("暂不给新增卖出数量" in line, want is None)
+        r = mock.Mock(return_value={"compare": {"verdict": "一致", "why": []}, "mine": {**m, "was_off": True}, "nav": m})
+        self.assertIsNone(self.cli(s, check=r)[1]["shares"])              # risk off both months: nothing turned
 
     def test_a_stock_stop_does_not_wait_for_spy(self):
         no = mock.Mock(side_effect=AssertionError("not reached"))
@@ -483,7 +508,7 @@ class SecondCloseTests(unittest.TestCase):
         self.assertIsNone(spy.page_close(None, date(2026, 12, 21)))
 
     def test_a_typed_price_is_checked_on_its_page(self):
-        d, q = date(2026, 12, 21), "USD 731.48 +4.09 (0.56%) At close: Dec 21, 2026"
+        d, q = date(2026, 12, 21), "NYSEARCA: SPY · USD 731.48 +4.09 (0.56%) At close: Dec 21, 2026"
         self.assertTrue(spy.quoted_close(self.PAGE, q, 731.48, d))
         self.assertFalse(spy.quoted_close(self.PAGE, q, 731.09, d))
         self.assertFalse(spy.quoted_close(self.PAGE, q.replace("731.48", "999.00"), 999.0, d))
@@ -491,6 +516,19 @@ class SecondCloseTests(unittest.TestCase):
         for url in ("httpINVALID", "https://finance.yahoo.com/quote/SPY", None):
             with self.assertRaises(SystemExit):
                 spy.second_close(d, 731.48, url, q)
+
+    def test_the_quote_itself_carries_ticker_day_field_and_price(self):
+        """Fourth audit 2026-12-22: QQQ's close passed because SPY stood elsewhere, and SPY's high passed as its close."""
+        d = date(2026, 11, 30)
+        good = "SPY regular session close on Nov 30, 2026 was 110.00 USD."
+        self.assertTrue(spy.quoted_close(good, good, 110, d))
+        for q in ("QQQ regular session close on Nov 30, 2026 was 110.00 USD.", "SPY intraday high Nov 30, 2026 was 110.00 USD.",
+                  "SPY after-hours close Nov 30, 2026 was 110.00 USD.", "SPY previous close on Nov 30, 2026 was 110.00 USD.",
+                  "SPY Nov 30, 2026 110.00 USD", "SPY close Nov 27, 2026, seen Nov 30, 2026: 110.00", "SPY close Nov 30, 2026 109.00, then 110.00",
+                  "SPY fell and QQQ close on Nov 30, 2026 was 110.00 USD.", "regular close on Nov 30, 2026 was 110.00 USD."):
+            with self.subTest(q=q):
+                self.assertFalse(spy.quoted_close("Watchlist SPY. " + q, q, 110, d))
+        self.assertIsNone(spy.page_close(self.PAGE.replace("At close", "After-hours"), date(2026, 12, 21)))
 
     def check(self, nav_days, **kw):
         end = date(2026, 11, 30)
@@ -500,7 +538,7 @@ class SecondCloseTests(unittest.TestCase):
         with mock.patch.object(spy, "yahoo", return_value=(prices, divs)), mock.patch.object(spy, "download"), mock.patch.object(spy, "sheet"), \
                 mock.patch.object(spy, "completed", return_value=end), mock.patch.object(spy, "parse_nav", return_value={d: v for d, v in prices.items() if nav_days or d < end}), \
                 mock.patch.object(spy, "second_close", **kw) as second:
-            return spy.check({**snap(since="2026-11-30"), "bar_next_month_end": None}), second
+            return spy.check({**snap(since="2026-04-30", month_end="2026-11-30"), "bar_next_month_end": None}), second
 
     def test_only_a_missing_nav_day_asks_for_it(self):
         r, second = self.check(True, return_value={"price": 999.0})
@@ -516,7 +554,7 @@ class QuantityTests(Journal):
     KEY = "restore:2026-12-21"
 
     def item(self, filled=0, working=0, at=None, **kw):
-        return {"key": self.KEY, "order": {"filled": filled, "working": working, "ts": (at or ny(2026, 12, 22, 9, 5)).isoformat()}, **kw}
+        return {"key": self.KEY, "check": {"ok": True, "why": None}, "order": {"filled": filled, "working": working, "ts": (at or ny(2026, 12, 22, 9, 5)).isoformat(), "evidence": "x"}, **kw}
 
     def q(self, s=None, mine=None, item=None, **kw):
         w = kw.get("working", 0)
@@ -571,6 +609,8 @@ class QuantityTests(Journal):
         due.merge(s)
         self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=self.AT)["shares"])              # broker state unknown
         due.add_note(key, 4, 2, "用户：成交 4，挂 2")
+        self.assertIn("还没独立复算", spy.sell(s, "DE", due.open_items(), at=self.AT)["why"])
+        due.set_check(key, None)
         for _ in range(2):
             items = due.open_items()
             self.assertEqual((due.uncovered(items[0])["left"], spy.sell(s, "DE", items, at=self.AT)["shares"]), (4, 4))
@@ -591,6 +631,7 @@ class QuantityTests(Journal):
                 due.merge(first)
                 due.merge(then)
                 due.add_note(key, 4, 2, "用户：累计成交 4，挂 2")
+                due.set_check(key, None)
                 self.assertEqual(due.uncovered(due.open_items()[0])["left"], 4)
                 self.assertEqual(spy.sell(then, "DE", due.open_items(), at=self.AT)["shares"], 4)
                 with self.assertRaises(SystemExit):
@@ -627,6 +668,7 @@ class QuantityTests(Journal):
         self.assertIn("不是新的买回信号", line)
         self.assertNotIn("约 75 股", line)
         due.confirm(key, "用户：4 月恢复后一直没买回")
+        due.set_check(key, None)
         due.merge(s)
         self.assertEqual(self.q(s, item=due.open_items()[0])["shares"], 75)
 
@@ -636,6 +678,18 @@ class QuantityTests(Journal):
         later = snap(rows=[row], since="2026-12-21")
         later["filter"]["month_end"] = "2027-01-29"
         self.assertIsNone(due.merge(later)[0]["block"])
+
+    def test_a_zero_account_is_a_figure_not_read(self):
+        self.assertIsNone(self.q(net_value=0, cash=0)["shares"])
+        self.assertEqual(self.q(cash=0)["shares"], 0)                          # no cash is possible
+
+    def test_too_many_shares_on_order_is_said(self):
+        item = self.item(75, 20, target={"shares": 90.0, "net_value": 12000.0, "price": 100.0}, core=75, review="x", first_seen="x")
+        r = self.q(snap([holding(13, "SPY", True, 75.0)], since="2026-12-21"), item=item, net_value=12000.0, working=20, cash_net_of_orders=True)
+        self.assertEqual((r["shares"], r["after_working"], r["over_target"]), (0, 95, 5))
+        line = due.lines([item])[0]
+        self.assertIn("多 5 股", line)
+        self.assertIn("核心仓为 95 股", line)
 
     def test_the_target_is_fixed_once_buying_starts(self):
         item = self.item(75, target={"shares": 75.0, "net_value": 10000.0, "price": 100.0})
@@ -671,6 +725,289 @@ class QuantityTests(Journal):
         for part in ("约 15 股", "估算", "MOO", "09:25", "01-04 09:30", "新加坡 01-04 22:30"):
             self.assertIn(part, row)
         self.assertIn("股数待核", execution.actions([], mf, ny(2026, 12, 31, 17, 0))[0]["text"])
+
+
+class SwitchTests(unittest.TestCase):
+    """Fourth audit 2026-12-22: normal before and after, Scout said a recovery had happened, and the tool gave 81 shares."""
+    DAY = "2026-12-31"
+
+    def m(self, was, off, day=DAY):
+        return {"known": True, "decided_on": day, "close": 110.0, "mean": 100.0, "off": off, "was_off": was, "changed": None if was is None else was != off}
+
+    def test_only_off_to_on_is_a_recovery(self):
+        for was, off, back, turn in ((False, False, False, False), (False, True, False, True), (True, True, False, False),
+                                     (True, False, True, False), (None, False, False, False)):
+            m = self.m(was, off)
+            with self.subTest(was=was, off=off):
+                self.assertEqual(spy.event({"mine": m, "nav": m}, self.DAY, False) is None, back)
+                self.assertEqual(spy.event({"mine": m, "nav": m}, self.DAY, True) is None, turn)
+        yes, no = self.m(True, False), self.m(False, False)
+        self.assertIsNotNone(spy.event({"mine": yes, "nav": no}, self.DAY, False))          # both series must show it
+        self.assertIsNotNone(spy.event({"mine": yes, "nav": None}, self.DAY, False))
+
+    def test_scouts_switch_day_is_compared(self):
+        end = date(2026, 12, 31)
+        f = lambda since, off=False: {"filter": {"off": off, "month_end": self.DAY, "since": since}}
+        same, back = self.m(False, False), self.m(True, False)
+        self.assertEqual(spy.compare(same, same, f(self.DAY), end)["verdict"], "待核")
+        self.assertEqual(spy.compare(back, back, f("2026-04-30"), end)["verdict"], "待核")
+        self.assertEqual(spy.compare(same, same, f("2026-04-30"), end)["verdict"], "一致")
+        self.assertEqual(spy.compare(back, back, f(self.DAY), end)["verdict"], "一致")
+
+    def test_an_older_recovery_is_judged_on_its_own_month_end(self):
+        end, later = date(2026, 11, 30), {"mine": self.m(False, False), "nav": self.m(False, False)}
+        for before, want in ((90.0, True), (100.0, False)):
+            closes = {end - timedelta(days=i): 100.0 for i in range(410) if spy.is_us_equity_trading_day(end - timedelta(days=i))}
+            closes[end], closes[spy.previous_month_end(end)] = 110.0, before
+            with mock.patch.object(spy, "yahoo", return_value=(closes, {})), mock.patch.object(spy, "download"), \
+                    mock.patch.object(spy, "sheet"), mock.patch.object(spy, "parse_nav", return_value=closes):
+                self.assertEqual(spy.event(later, "2026-11-30", False) is None, want)
+
+
+SEEDS = int(os.environ.get("SEEDS", 60))
+
+
+class StateTests(Journal):
+    """The reminder, the calculator and the ledger on every state, instead of one test per audit finding."""
+
+    def one_voice(self, s, at=None):
+        """Whatever the state: a count in the reminder is the calculator's count, and nothing else reads like an order."""
+        items = due.open_items()
+        for it, line in zip(sorted(items, key=lambda x: (not x["key"].startswith("sell:"), x["first_seen"])), due.lines(items)):
+            d = due.decide(it, items)
+            if d["kind"] not in ("ok", "unchecked", "orders"):
+                self.assertTrue(line.startswith("⚠️ 待执行（有条件）"), line)
+                self.assertNotRegex(line, r"股转现金|没有挂单|余仓 \d")
+            if d["left"]:
+                self.assertIn(f"还有 {d['left']:g} 股没有挂单", line)
+            else:
+                self.assertNotIn("股没有挂单", line)
+        q = spy.sell(s, "SPY", items)
+        mine = [due.decide(x, items) for x in items if x["key"] in {d["key"] for d in s["due"] if d["key"].startswith("sell:")}]
+        if s["filter"] and mine:
+            self.assertEqual(q["shares"], None if any(d["kind"] != "ok" for d in mine) else sum(d["left"] for d in mine))
+        elif mine:
+            self.assertIsNone(q["shares"])
+        return q
+
+    def test_every_combination_of_one_core_sale(self):
+        import itertools
+        key, buy = "sell:13:2026-12-21", "restore:2026-11-30"
+        n = given = 0
+        for off, mixed, note, check, other in itertools.product((True, None), (False, True), (None, (0, 0), (0, 10), (4, 2), (10, 0), "stale"),
+                                                                (None, "ok", "bad"), (None, (0, 20), (10, 0))):
+            due.log_path().unlink(missing_ok=True)
+            self.at(ny(2026, 12, 21, 9, 0))
+            if other:
+                due.merge(snap(rows=[{"key": buy, "text": "恢复", "remaining": None}], since="2026-11-30"))
+                due.add_note(buy, *other, "用户：买单")
+            row = {**sale(13, "SPY"), "text": "⚠️ 待执行：SPY 2026-12-21 核心仓避险转现金，卖出记录余仓 10 股转现金。计划开盘 2026-12-22 09:30 美东。x",
+                   **({"mixed": True, "remaining": None} if mixed else {})}
+            s = snap([holding(13, "SPY", True)], [row], off=True, since="2026-12-21")
+            if off is None:
+                s["filter"] = None
+            due.merge(s)
+            if check:
+                due.set_check(key, None if check == "ok" else "切换没有发生")
+            if note == "stale":
+                due.add_note(key, 0, 5, "用户：昨天挂 5")
+            self.at(ny(2026, 12, 22, 9, 5))
+            if note and note != "stale":
+                due.add_note(key, *note, "用户：今天")
+            with self.subTest(off=off, mixed=mixed, note=note, check=check, other=other):
+                q = self.one_voice(s)
+                clean = off and not mixed and note and note != "stale" and (check == "ok" or not check and sum(note) == 10 or not check and False)
+                clean = clean and (not other or other == (10, 0))               # those ten are the ten Scout shows
+                self.assertEqual(q["shares"], 10 - sum(note) if clean else None)
+                given += bool(clean)
+                n += 1
+        self.assertEqual(n, 216)
+        self.assertGreater(given, 8)
+
+    def test_cancelling_the_old_buy_frees_the_sale_at_once(self):
+        buy, key = "restore:2026-11-30", "sell:13:2026-12-21"
+        due.merge(snap(rows=[{"key": buy, "text": "恢复", "remaining": None}], since="2026-11-30"))
+        due.add_note(buy, 10, 20, "用户：成交 10，挂 20")
+        s = snap([holding(13, "SPY", True)], [sale(13, "SPY")], off=True, since="2026-12-21")
+        due.merge(s)
+        due.add_note(key, 0, 0, "用户：没有卖单")
+        due.set_check(key, None)
+        self.assertIsNone(self.one_voice(s)["shares"])
+        self.assertIn("核心仓为 30 股", " ".join(due.lines(due.open_items())))
+        due.add_note(buy, 10, 0, "用户：买单撤了")
+        self.assertEqual([x["key"] for x in due.open_items()], [key])           # not "20 working" and "0 working" in one line
+        self.assertEqual(self.one_voice(s)["shares"], 10)
+
+    def test_an_order_placed_after_the_last_note_is_not_forgotten(self):
+        """Found by the random histories: 0 / 0 noted, an order placed, the signal ends, and the item closed on the old note."""
+        due.merge(snap([holding(13, "SPY", True)], [sale(13, "SPY")], off=True, since="2026-12-21"))
+        due.add_note("sell:13:2026-12-21", 0, 0, "用户：还没挂")
+        self.at(ny(2027, 2, 1, 9, 5))
+        on = snap([holding(13, "SPY", True)], since="2027-01-29")
+        self.assertIn("再看一次", due.lines(due.merge(on))[0])
+        due.add_note("sell:13:2026-12-21", 0, 0, "用户：没有挂单")
+        self.assertEqual(due.open_items(), [])
+
+    def test_a_second_signal_on_the_same_shares_waits_for_the_first(self):
+        """Found by the random histories: 34 shares still on sale from the first signal, and the second asked for all 75."""
+        old, new = "sell:13:2026-12-21", "sell:13:2027-02-26"
+        due.merge(snap([holding(13, "SPY", True, 75.0)], [sale(13, "SPY", 75.0)], off=True, since="2026-12-21"))
+        due.add_note(old, 3, 34, "用户：成交 3，挂 34")
+        due.merge(snap([holding(13, "SPY", True, 75.0)], since="2027-01-29"))
+        s = snap([holding(13, "SPY", True, 75.0)], [sale(13, "SPY", 75.0, "2027-02-26")], off=True, since="2027-02-26")
+        self.at(ny(2027, 3, 1, 9, 5))
+        due.merge(s)
+        due.set_check(new, None)
+        due.add_note(new, 0, 0, "用户：新的还没挂")
+        self.assertIsNone(self.one_voice(s)["shares"])
+        due.add_note(old, 3, 0, "用户：旧单撤了")
+        s = snap([holding(13, "SPY", True, 72.0)], [sale(13, "SPY", 72.0, "2027-02-26")], off=True, since="2027-02-26")
+        self.assertEqual([x["key"] for x in due.merge(s)], [new])
+        self.assertEqual(self.one_voice(s)["shares"], 72)
+
+    def test_a_difference_beyond_the_target_stays_open(self):
+        key = "restore:2026-12-21"
+        for broker, scout, still in ((90, 95, True), (95, 95, True), (90, 90, False), (95, 90, True)):
+            due.log_path().unlink(missing_ok=True)
+            due.merge(snap(rows=[{"key": key, "text": "恢复", "remaining": None}], since="2026-12-21"))
+            due.set_target(key, 90.0, 12000.0, 100.0)
+            due.add_note(key, broker, 0, "用户：成交")
+            items = due.merge(snap([holding(13, "SPY", True, float(scout))], since="2026-12-21"))
+            self.assertEqual(bool(items), still, (broker, scout))
+            if still:
+                self.assertIn("5 股", due.lines(items)[0])
+        due.add_note(key, 95, 0, "用户：多出的 5 股是另外买的", settled=True)
+        self.assertEqual(due.open_items(), [])
+
+    def test_random_histories_never_oversell_overbuy_or_forget_an_order(self):
+        """Broker, Scout and ledger drift apart at random while the filter turns; signals come from execution.actions."""
+        import random
+        numbers = questions = 0
+        for seed in range(SEEDS):
+            rnd = random.Random(seed)
+            due.log_path().unlink(missing_ok=True)
+            day = date(2026, 1, 30)
+            since, off, trades, tid = str(day), True, [dict(id=1, ticker="SPY", shares=75.0, sold_shares=0.0, entry_price=100, last_close=100, plan={})], 1
+            pos, filled, working, booked, sold = 75.0, {}, {}, {}, []
+            self.at(datetime.combine(spy.next_us_equity_trading_day(day), datetime.min.time().replace(hour=9, minute=5), NY))
+
+            def scan(mixed=False):
+                f = {"off": off, "since": since, "month_end": since, "close": 100.0}
+                held = [t for t in trades if t["shares"] - t["sold_shares"] > 0]
+                rows = []
+                for a in execution.actions(held, f, now=rec.ny_now(), settings={"account_size": 10000}):
+                    sell = a["key"].startswith("sell:")
+                    t = next((t for t in held if sell and str(t["id"]) == a["key"].split(":")[1]), None)
+                    rows.append({"key": a["key"], "text": a["text"], "ticker": "SPY", "trade_id": str(t["id"]) if t else None, "trigger": since,
+                                 "remaining": t["shares"] - t["sold_shares"] if t and not mixed else None,
+                                 "recorded": sum(n for d, i, n in sold if i == t["id"] and d > since) if t and not mixed else None, "mixed": bool(t and mixed)})
+                s = {"session": since, "due": rows, "filter": f, "settings": {"satellite_max_pct": 0.25, "satellite_used": 0.0, "account_size": 10000},
+                     "holdings": [{"id": t["id"], "ticker": "SPY", "core": True, "remaining": t["shares"] - t["sold_shares"]} for t in held]}
+                due.merge(s)
+                return s
+
+            def tell():                                                     # the user reads the broker's page aloud
+                for it in due.open_items():
+                    k = it["key"]
+                    if it.get("block"):                                     # and answers the question about the record
+                        due.confirm(k, "用户：是没做完的买回")
+                    if k.startswith(("sell:", "restore:")):
+                        due.add_note(k, filled.get(k, 0.0), working.get(k, 0.0), "用户：券商页面")
+                        if k in {x["key"] for x in due.open_items()}:
+                            due.set_check(k, None)
+
+            def ask(s):
+                nonlocal numbers
+                items = due.open_items()
+                self.one_voice(s)
+                out = {}
+                for d in s["due"]:
+                    it = next((x for x in items if x["key"] == d["key"]), None)
+                    if d["key"].startswith("sell:") and it:
+                        left = due.decide(it, items)["left"]
+                        if left:
+                            self.assertLessEqual(left + sum(working.values()), pos + 1e-9, (seed, "oversold", left, working, filled, booked, [(t["id"], t["shares"], t["sold_shares"]) for t in trades], due.lines(items)))
+                            out[d["key"]] = left
+                it = next((x for x in items if x["key"].startswith("restore:") and not x.get("ended")), None)
+                if it and not off:
+                    w = working.get(it["key"], 0.0)
+                    q = spy.restore({"known": True, "off": False}, s, net_value=10000.0, cash=10000.0, working=w, price=100.0, verdict="一致",
+                                    item=it, items=items, cash_net_of_orders=True)
+                    if q["shares"] is not None:
+                        due.set_target(it["key"], q["target_shares"], q["net_value"], q["price"])
+                    if q["shares"]:
+                        self.assertLessEqual(pos + sum(working.values()) + q["shares"], 75 + 1e-9, (seed, "overbought"))
+                        out[it["key"]] = float(q["shares"])
+                numbers += len(out)
+                return out
+
+            def fill(k, n):
+                nonlocal pos
+                working[k] -= n
+                filled[k] = filled.get(k, 0.0) + n
+                pos += -n if k.startswith("sell:") else n
+
+            def book(k):                                                    # Scout is told about the fills so far
+                nonlocal tid
+                n = filled.get(k, 0.0) - booked.get(k, 0.0)
+                if n <= 0:
+                    return
+                booked[k] = filled[k]
+                if k.startswith("sell:"):
+                    sold.append((str(rec.ny_now().date()), int(k.split(":")[1]), n))
+                    next(t for t in trades if str(t["id"]) == k.split(":")[1])["sold_shares"] += n
+                else:
+                    tid += 1
+                    trades.append(dict(id=tid, ticker="SPY", shares=n, sold_shares=0.0, entry_price=100, last_close=100, plan={}))
+
+            for _ in range(40):
+                move = rnd.choice(("scan", "scan", "mixed", "order", "order", "fill", "fill", "cancel", "book", "book", "flip"))
+                live = [k for k, n in working.items() if n > 0]
+                if move == "flip" and rnd.random() < 0.5:
+                    day = spy.next_us_equity_trading_day(day)
+                    while not spy.is_month_end(day):
+                        day = spy.next_us_equity_trading_day(day)
+                    since, off = str(day), not off
+                    self.at(datetime.combine(spy.next_us_equity_trading_day(day), datetime.min.time().replace(hour=9, minute=5), NY))
+                elif move == "order":
+                    s = scan()
+                    tell()
+                    s = scan()
+                    for k, n in ask(s).items():
+                        working[k] = working.get(k, 0.0) + rnd.choice((n, max(1.0, n // 2)))
+                elif move == "fill" and live:
+                    k = rnd.choice(live)
+                    fill(k, rnd.choice((working[k], min(working[k], 1.0))))
+                elif move == "cancel" and live:
+                    working[rnd.choice(live)] = 0.0
+                elif move == "book" and filled:
+                    book(rnd.choice(sorted(filled)))
+                self.one_voice(scan(mixed=move == "mixed"))
+                for k, n in working.items():
+                    if n > 0:
+                        self.assertIn(k, [x["key"] for x in due.open_items()], (seed, "an order on the books was forgotten"))
+            asked = False
+            for turn in range(12):                                          # then the user follows the tool to the end
+                for k in list(working):
+                    fill(k, working[k])
+                for k in list(filled):
+                    book(k)
+                s = scan()
+                tell()
+                s = scan()
+                for k, n in ask(s).items():
+                    working[k] = working.get(k, 0.0) + n
+                for it in due.open_items():                                 # shares from an earlier buy recorded months late
+                    if turn > 6 and it["key"].startswith("restore:") and it.get("review") and "两边先对齐" in due.restore_gap(it):
+                        due.add_note(it["key"], filled.get(it["key"], 0.0), 0, "用户：是上一次买的", settled=True)
+                        asked = True
+            questions += asked
+            left = [x["key"] for x in due.open_items()]
+            self.assertTrue(all(k.startswith("reconcile:") for k in left), (seed, off, pos, filled, booked, due.lines(due.open_items())))
+            if f"reconcile:{since}" not in due.ledger() and not asked:                    # recovered with part of the core kept: a question, no size
+                self.assertEqual(pos, 0 if off else 75, seed)
+        self.assertGreater(numbers, SEEDS * 2)                                # not vacuous
+        self.assertLessEqual(questions, SEEDS // 20)
 
 
 class QuoteTests(unittest.TestCase):

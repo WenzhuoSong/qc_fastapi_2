@@ -17,7 +17,9 @@ now (a cancel is working 0). Shares due are counted from what was held at the tr
 it recorded since), so it does not matter whether Scout or the note is updated first. A restore closes only against the
 target `analyst_spy restore` fixed from the broker's net value, never against Scout's account setting. Signal, order and
 position are separate states: when the signal ends (the filter turns again, the shares are gone) the item stops asking for
-new orders but stays open until the orders and fills on record are accounted for. A report, a push or a theoretical open price is never evidence of a fill.
+new orders but stays open until the orders and fills on record are accounted for. `decide` is the one judgement of
+whether an item may carry a share count; the reminder lines and both `analyst_spy` calculators read it, so they cannot
+disagree. A report, a push or a theoretical open price is never evidence of a fill.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 from datetime import date, datetime, time
 from pathlib import Path
@@ -64,27 +67,42 @@ def ledger() -> dict[str, dict]:
     out: dict[str, dict] = {}
     for e in events():
         k = e["key"]
-        it = out.setdefault(k, {"key": k, "first_seen": e["ts"], "closed": None, "order": None, "origin": None})
+        it = out.setdefault(k, {"key": k, "first_seen": e["ts"], "closed": None, "order": None, "origin": None, "cores": [], "others": 0.0})
         if e["op"] == "seen":
             if it["closed"]:                          # a new round: old fills and the old target do not carry over
-                it.update(order=None, target=None, origin=None)
-            it.update({x: e.get(x) for x in ("ticker", "remaining", "text", "trade_id", "trigger", "block")}, last_seen=e["ts"],
+                it.update(order=None, target=None, origin=None, check=None, cores=[], others=0.0)
+            it.update({x: e.get(x) for x in ("ticker", "remaining", "text", "trade_id", "trigger", "block", "doubt")}, last_seen=e["ts"],
                       closed=None, review=None, ended=None, core=None)
             if e.get("remaining") is not None:
-                it["origin"] = max(it.get("origin") or 0, e["remaining"] + (e.get("recorded") or 0))
+                it["origin"] = max(it.get("origin") or 0, held_at_trigger(it, e))
         elif e["op"] == "confirm":
             it["block"] = None
         elif e["op"] == "target":
             it["target"] = {x: e.get(x) for x in ("shares", "net_value", "price", "ts")}
         elif e["op"] == "review":
-            it.update(review=e["why"], core=e.get("core"))
+            it.update(review=e["why"], core=e.get("core"), doubt=e.get("doubt"))
         elif e["op"] == "ended":
-            it.update(ended=e["why"], pending=e["pending"], core=e.get("core"))
+            it.update(ended=e["why"], core=e.get("core"), remaining=e.get("remaining", it.get("remaining")))
+        elif e["op"] == "check":
+            it["check"] = {"ok": not e.get("why"), "why": e.get("why")}
         elif e["op"] == "note":
             it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts")}
         elif e["op"] == "closed":
             it.update(closed=e["why"], settled=bool(e.get("settled")))
+            for y in out.values():                    # an earlier signal's fills on the same lot are not this one's
+                if (y is not it and not y["closed"] and it.get("trade_id") and y.get("trade_id") == it["trade_id"]
+                        and y["origin"] is not None and it["origin"] is not None):
+                    before = max(0.0, it["origin"] - y["origin"]) if y["trigger"] > it["trigger"] else 0.0
+                    n = max(0.0, (it["order"] or {}).get("filled", 0.0) - before)
+                    y.update(others=y["others"] + n, origin=max(0.0, y["origin"] - n))
+        if e.get("core") is not None:
+            it["cores"] = [*it["cores"], e["core"]]
     return out
+
+
+def held_at_trigger(it: dict, row: dict) -> float:
+    """Shares held when the signal came: what is left plus the sells Scout recorded since, less those of another signal."""
+    return row["remaining"] + max(0.0, (row.get("recorded") or 0) - it.get("others", 0.0))
 
 
 def open_items() -> list[dict]:
@@ -112,32 +130,68 @@ def closing(item: dict, snap: dict) -> str | None:
 
 
 def restore_complete(item: dict, snap: dict) -> bool:
-    """Within one share of the target fixed from the broker's net value, nothing working. Without that target it is
-    never complete by itself: Scout's account setting is not the broker's account (audit 2026-12-22)."""
-    target, o, core = item.get("target"), item.get("order"), [h for h in snap["holdings"] if h["core"]]
-    if not target or not o or o["working"] or any(h["ticker"] != "SPY" for h in core):
+    """Target, broker and Scout agree and nothing is working. Without a target fixed from the broker's net value it is
+    never complete by itself, and shares beyond the target or beyond the broker's fills are a difference to explain."""
+    core = [h for h in snap["holdings"] if h["core"]]
+    if not item.get("target") or not item.get("order") or any(h["ticker"] != "SPY" for h in core):
         return False
-    return target["shares"] - min(sum(h["remaining"] for h in core), o["filled"]) < 1 - 1e-9     # both records say so
+    return restore_gap({**item, "core": sum(h["remaining"] for h in core)}) is None
 
 
-def loose_ends(item: dict, snap: dict) -> str | None:
-    """What is still unaccounted for once an item's signal has ended; None when nothing is. An order placed on the old
-    signal does not disappear with it, and a fill Scout has not recorded is a position nobody watches."""
-    o, sell = item.get("order"), item["key"].startswith("sell:")
-    if not sell and not item["key"].startswith("restore:"):
-        return None
-    h = next((x for x in snap["holdings"] if str(x["id"]) == str(item.get("trade_id"))), None) if sell else None
-    gone = sell and h is None
+SAME = 0.01                                           # shares; fractional fills are typed rounded
+
+
+def restore_gap(it: dict) -> str | None:
+    """What still separates target, broker and Scout on a restore; None when all three agree."""
+    t, o, core = it.get("target"), it.get("order"), it.get("core") or 0
     if not o:
-        return None if gone else "没有券商记录：先看有没有这个信号留下的挂单或成交"
+        return "还没有券商记录"
+    total = o["filled"] + o["working"]
+    if t and total - t["shares"] >= 1 - 1e-9:
+        return (f"成交加挂单 {total:g} 股，比核定目标 {t['shares']:g} 股多 {total - t['shares']:g} 股："
+                + ("先在券商核对并处理多出的挂单" if o["working"] else "先核对原因"))
+    if abs(core - o["filled"]) > SAME:
+        return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {core:g} 股，相差 {abs(core - o['filled']):g} 股：两边先对齐"
+    if not t:
+        return "目标股数还没按券商净值核定（analyst_spy restore）"
+    if o["working"]:
+        return f"还有 {o['working']:g} 股挂着"
+    return "买回还没到核定的目标" if t["shares"] - o["filled"] >= 1 - 1e-9 else None
+
+
+def loose(it: dict) -> str | None:
+    """What is still unaccounted for once an item's signal has ended; None when nothing is. An order placed on the old
+    signal does not disappear with it, and a fill Scout has not recorded is a position nobody watches. Computed from the
+    item every time, so a new broker note never stands beside an old sentence."""
+    o, sell = it.get("order"), it["key"].startswith("sell:")
+    if not sell and not it["key"].startswith("restore:"):
+        return None
+    if not o:
+        return None if sell and not it.get("remaining") else "没有券商记录：先看有没有这个信号留下的挂单或成交"
     if o["working"]:
         return f"台账还有 {o['working']:g} 股{'卖' if sell else '买'}单挂着：到券商核对，撤单或成交后更新记录"
-    if sell:
-        recorded = (item.get("origin") or 0) - (0 if gone else h["remaining"])
-    else:
-        recorded = sum(x["remaining"] for x in snap["holdings"] if x["core"])
-    if abs(recorded - o["filled"]) > 1e-9 and (sell or recorded < o["filled"]):
-        return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {recorded:g} 股：两边先对齐"
+    if sell and it.get("origin") is None and o["filled"]:
+        return "触发时的持股没有读清：对照券商成交和 Scout 记录"
+    # shares bought may since have been sold on a later signal: any count Scout showed after the purchase will do
+    seen = [it["origin"] - (it.get("remaining") or 0) if it.get("origin") is not None else 0.0] if sell else it.get("cores") or [0]
+    if any(abs(x - o["filled"]) <= SAME for x in seen):
+        # an order placed after the last note is on no record: only a full fill, or a look at the broker today, ends it
+        full = it["origin"] if sell else (it.get("target") or {}).get("shares")
+        noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY).date()
+        if full and full - o["filled"] < (SAME if sell else 1 - 1e-9) or noted == rec.ny_now().date():
+            return None
+        return f"券商记录停在 {noted:%m-%d}：再看一次有没有后来挂的单或成交，用 analyst_due note 记下"
+    return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {seen[-1]:g} 股：两边先对齐"
+
+
+def doubt(key: str, row: dict | None, snap: dict) -> str | None:
+    """Why the snapshot itself cannot carry a share count for this item."""
+    if row and row.get("mixed"):
+        return "持仓与卖出记录对不上，余仓待核（重跑 analyst_due）"
+    from scout.levels import is_core
+
+    if not snap["filter"] and (key.startswith("restore:") or row and key.startswith("sell:") and is_core(row["ticker"])):
+        return "大盘过滤状态读不到"
     return None
 
 
@@ -152,6 +206,29 @@ def blocked(key: str, snap: dict, before: dict) -> str | None:
     return None
 
 
+def unlisted(state: dict[str, dict], listed: set[str], snap: dict) -> list[dict]:
+    """What the snapshot changes on the open items Scout no longer lists."""
+    rows, core = [], sum(h["remaining"] for h in snap["holdings"] if h["core"])
+    for k, it in state.items():
+        if k in listed or it["closed"]:
+            continue
+        why = it.get("ended") or closing(it, snap)
+        if why:
+            h = next((x for x in snap["holdings"] if str(x["id"]) == str(it.get("trade_id"))), None)
+            now = {"why": why, "core": core, **({"remaining": h["remaining"] if h else 0.0} if k.startswith("sell:") else {})}
+            if not loose({**it, **now, "cores": [*it["cores"], core]}):
+                rows.append({"op": "closed", "key": k, **now})
+            elif (it.get("ended"), it.get("core"), it.get("remaining")) != (why, core, now.get("remaining", it.get("remaining"))):
+                rows.append({"op": "ended", "key": k, **now})
+            continue
+        why, unsure = "Scout 不再列出，但还没有成交或规则变化的证据", doubt(k, None, snap)
+        if k.startswith("restore:"):
+            why = "已有核心仓：" + (restore_gap({**it, "core": core}) or "核心仓里有 SPY 以外的 ETF，人工核对")
+        if (it.get("review"), it.get("core"), it.get("doubt")) != (why, core, unsure):
+            rows.append({"op": "review", "key": k, "why": why, "core": core, "doubt": unsure})
+    return rows
+
+
 def merge(snap: dict) -> list[dict]:
     """Bring the log up to this snapshot; returns the open items. Running it again on the same facts adds nothing."""
     with rec.locked():
@@ -163,32 +240,19 @@ def merge(snap: dict) -> list[dict]:
                                                       or old and old.get("settled")):
                 continue                              # the restore item covers it, or it was checked and settled
             listed.add(a["key"])
-            a = {k: v for k, v in a.items() if k != "mixed"}
+            a = {**{k: v for k, v in a.items() if k != "mixed"}, "doubt": doubt(a["key"], a, snap)}
             if a["key"].startswith("restore:"):
                 a = {**a, "block": old.get("block") if old and not old["closed"] else blocked(a["key"], snap, before)}
-            if (not old or old["closed"] or old.get("review") or old.get("ended") or old.get("text") != a["text"]
+            if (not old or old["closed"] or old.get("review") or old.get("ended") or old.get("text") != a["text"] or old.get("doubt") != a["doubt"]
                     or old.get("remaining") != a.get("remaining")
-                    or a.get("remaining") is not None and a["remaining"] + (a.get("recorded") or 0) > (old.get("origin") or 0) + 1e-9):
+                    or a.get("remaining") is not None and held_at_trigger(old, a) > (old.get("origin") or 0) + 1e-9):
                 append({"op": "seen", **a})
-        for k, it in before.items():
-            if k in listed or it["closed"]:
-                continue
-            why, core = it.get("ended") or closing(it, snap), sum(h["remaining"] for h in snap["holdings"] if h["core"])
-            if why:
-                pending = loose_ends(it, snap)
-                if not pending:
-                    append({"op": "closed", "key": k, "why": why})
-                elif (it.get("ended"), it.get("pending")) != (why, pending):
-                    append({"op": "ended", "key": k, "why": why, "pending": pending, "core": core})
-                continue
-            why = "Scout 不再列出，但还没有成交或规则变化的证据"
-            if k.startswith("restore:"):
-                why = ("已有核心仓，买回还没到核定的目标" if it.get("target")
-                       else "已有核心仓，但目标股数还没按券商净值核定（analyst_spy restore）")
-                if (it.get("target") and it.get("order") and it["target"]["shares"] - core < 1 - 1e-9 and not it["order"]["working"]):
-                    why = f"Scout 已到目标，但台账的券商累计成交只有 {it['order']['filled']:g} 股：先核对券商再更新记录"
-            if (it.get("review"), it.get("core")) != (why, core):
-                append({"op": "review", "key": k, "why": why, "core": core})
+        for _ in range(4):                            # closing one item can settle another on the same shares
+            rows = unlisted(ledger(), listed, snap)
+            for row in sorted(rows, key=lambda r: r["op"] == "closed"):
+                append(row)
+            if not any(r["op"] == "closed" for r in rows):
+                break
     return open_items()
 
 
@@ -219,42 +283,122 @@ def stale(o: dict, at: datetime) -> str | None:
     return None
 
 
-def headline(it: dict) -> str:
-    """Written from the item's present state; Scout's own text only while it still describes that state."""
-    text = it.get("text") or f"⚠️ 待执行（有条件）：{it['key']}"
-    what = f"{it.get('ticker') or 'SPY'} 卖出" if it["key"].startswith("sell:") else "SPY 买回"
+def is_core_item(it: dict) -> bool:
+    from scout.levels import is_core
+
+    return it["key"].startswith("restore:") or it["key"].startswith("sell:") and is_core(it.get("ticker") or "")
+
+
+def unsettled(it: dict, items: list[dict]) -> str | None:
+    """Orders or fills of another item on the same position that are not accounted for: the other side of the core, or an
+    earlier signal on the same shares. New shares are counted only without them."""
+    sell = it["key"].startswith("sell:")
+    for x in items:
+        other = x["key"].startswith("sell:")
+        same = is_core_item(it) and is_core_item(x) or sell and other and x.get("ticker") == it.get("ticker")
+        if x["key"] == it["key"] or not same or not (x.get("ended") or other != sell):
+            continue
+        why = loose(x)
+        if why:
+            side = "相反方向的" if other != sell else "之前的"
+            return f"同一持仓还有{side}{'卖出' if other else '买回'}事项没核清（{x['key']}，{why}）"
+    return None
+
+
+def after_fills(items: list[dict]) -> float | None:
+    """The core position if every working order on record fills; None while any part of it is unknown."""
+    core = [x for x in items if is_core_item(x)]
+    sells, buys = [x for x in core if x["key"].startswith("sell:")], [x for x in core if x["key"].startswith("restore:")]
+    if any(not x.get("order") or x.get("doubt") for x in core):
+        return None
+    n, lots = 0.0, {}
+    for x in sells:
+        u = uncovered(x)
+        if u["unrecorded"] is None or x.get("remaining") is None:
+            return None
+        lots[x.get("trade_id")] = x["remaining"]      # two signals on one lot are one holding
+        n -= u["unrecorded"] + u["working"]
+    n += sum(lots.values())
+    if not sells:
+        n = max((x.get("core") or 0 for x in buys), default=0.0)
+    for x in buys:
+        o = x["order"]
+        seen = max([0.0, *(c for c in (*(x.get("cores") or []), x.get("core") or 0) if c <= o["filled"] + SAME)])
+        n += max(0.0, o["filled"] - seen) + o["working"]
+    return n
+
+
+def decide(it: dict, items: list[dict], at: datetime | None = None) -> dict:
+    """The one judgement of an item, read by the reminder and by both calculators. `kind`: `ended`, `record` (not a live
+    signal), `hold` (the evidence does not carry a share count), `orders` (the trigger stands, the broker's state is not known
+    now), `unchecked` (not recomputed outside Scout yet), `ok`. Only `ok` carries `left` (sells); why says what is missing."""
+    o, u = it.get("order"), uncovered(it)
+    sell = it["key"].startswith("sell:")
+
+    def out(kind: str, why: str | None = None) -> dict:
+        return {"kind": kind, "why": why, "left": u["left"] if kind == "ok" else None, "after": after_fills(items) if is_core_item(it) else None}
+
     if it.get("ended"):
-        return f"⚠️ 待执行（有条件）：{what}（{it['key'].rsplit(':', 1)[-1]}）的信号已结束（{it['ended']}），不再为它下新单。{it['pending']}"
-    if it.get("block"):                               # no share estimate from a signal that is not live
-        return f"⚠️ 待执行（有条件）：核对核心仓，不是新的买回信号。{it['block']}"
+        return out("ended", loose(it) or "挂单和成交已核清，重跑 analyst_due 后结案")
+    if it.get("block"):
+        return out("record", it["block"])
+    if not sell and not it["key"].startswith("restore:"):
+        return out("ok")
+    why = it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else None)
+    if why:
+        return out("hold", why)
+    chk = it.get("check")
+    if chk and not chk["ok"]:
+        return out("hold", f"触发没有通过独立复算（{chk['why']}）")
+    if sell and it.get("remaining") is None:
+        return out("hold", "余仓未知")
+    if not o:
+        return out("orders", "成交状态未知：先核对券商，再决定是否下单")
+    old = stale(o, at or rec.ny_now())
+    if old and (not sell or u["working"] or u["left"]):
+        return out("orders", f"订单状态待重新确认：{old}，更新记录前不给数量")
+    if not chk and (not sell or u["left"]):
+        return out("unchecked", f"触发还没独立复算：先跑 analyst_spy {'sell ' + it['ticker'] if sell else 'restore'}，之前不给新增数量")
+    return out("ok")
+
+
+def headline(it: dict, d: dict) -> str:
+    """Scout's own sentence only while the trigger stands; otherwise the event, what is missing and what to check, with no
+    instruction to trade and no share count to act on (fourth audit 2026-12-22)."""
+    sell, day = it["key"].startswith("sell:"), it["key"].rsplit(":", 1)[-1]
+    name = f"{it.get('ticker') or 'SPY'} 卖出" if sell else "SPY 买回"
+    if d["kind"] == "ended":
+        return f"⚠️ 待执行（有条件）：{name}（{day}）的信号已结束（{it['ended']}），不再为它下新单。{d['why']}"
+    if d["kind"] == "record":
+        return f"⚠️ 待执行（有条件）：核对核心仓，不是新的买回信号。{d['why']}"
+    if d["kind"] == "hold":
+        plan = re.search(r"计划开盘 [^，。]*", it.get("text") or "")
+        return (f"⚠️ 待执行（有条件）：{name}事项（触发日 {day}{'，' + plan[0] if plan else ''}）待核，暂不给新增{'卖出' if sell else '买回'}数量。"
+                f"原因：{d['why']}。先核对券商持仓和挂单")
     if it["key"].startswith("restore:") and (it.get("review") or it.get("target") or it.get("order")):
-        t = it.get("target")
-        return (f"⚠️ 待执行（有条件）：{it['key'][8:]} 过滤恢复后的 SPY 买回还没完成。Scout 记录核心 {it.get('core') or 0:g} 股，"
-                + (f"核定目标 {math.floor(t['shares'] + 1e-9)} 股" if t else "目标股数还没按券商净值核定") + "；还差多少用 analyst_spy restore 算")
-    return text
+        t, gap = it.get("target"), restore_gap(it)
+        return (f"⚠️ 待执行（有条件）：{day} 过滤恢复后的 SPY 买回还没结案。Scout 记录核心 {it.get('core') or 0:g} 股，"
+                + (f"核定目标 {t['shares']:g} 股" if t else "目标股数还没按券商净值核定") + (f"；{gap}" if gap and it.get("order") else "")
+                + "。还差多少用 analyst_spy restore 算")
+    return it.get("text") or f"⚠️ 待执行（有条件）：{it['key']}"
 
 
 def lines(items: list[dict]) -> list[str]:
     out = []
     for it in sorted(items, key=lambda x: (not x["key"].startswith("sell:"), x["first_seen"])):
-        text = headline(it)
-        u, o = uncovered(it), it.get("order")
-        old = stale(o, rec.ny_now()) if o else None
+        d, o = decide(it, items), it.get("order")
+        text, sell = headline(it, d), it["key"].startswith("sell:")
         if o:
-            text += (f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股")
-            if it.get("ended"):
-                pass                                  # the headline names what is open; no quantity for an ended signal
-            elif u.get("conflict"):
-                text += f"；{u['conflict']}：先看券商成交，更新记录前不给数量"
-            elif old and (u["working"] or u["left"] != 0):
-                text += f"；订单状态待重新确认：{old}，更新记录前不给数量"
-            elif u["left"] is not None:
-                text += (f"；还有 {u['left']:g} 股没有挂单" if u["left"] else "；余量都已挂单，核对成交，不要重复下单" if u["working"]
-                         else "；已报成交，Scout 还没记录，请补录卖出")
-        elif it["key"].startswith("sell:") and not it.get("ended"):
-            text += "。成交状态未知：先核对券商，再决定是否下单"
-        if it.get("review") and not it.get("ended"):
+            text += f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
+        if d["kind"] in ("orders", "unchecked"):
+            text += f"{'；' if o else '。'}{d['why']}"
+        elif d["kind"] == "ok" and sell:
+            text += (f"；还有 {d['left']:g} 股没有挂单" if d["left"] else "；余量都已挂单，核对成交，不要重复下单" if o["working"]
+                     else "；已报成交，Scout 还没记录，请补录卖出")
+        elif it.get("review") and not sell and not it["key"].startswith("restore:"):
             text += f"（{it['review']}，仍需核对）"
+        if o and o["working"] and is_core_item(it):
+            text += (f"；现有挂单全部成交后，核心仓为 {d['after']:g} 股" if d["after"] is not None else "；现有挂单全部成交后的核心仓：待核")
         out.append(text)
     return out
 
@@ -279,6 +423,8 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
                 **({"corrects": prev["filled"]} if correct and prev else {})})
         if settled:
             append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
+        elif it.get("ended") and not loose(ledger()[key]):
+            append({"op": "closed", "key": key, "why": f"{it['ended']}；挂单和成交已核清"})
 
 
 def confirm(key: str, evidence: str) -> None:
@@ -290,6 +436,15 @@ def confirm(key: str, evidence: str) -> None:
         if not it or it["closed"] or not it.get("block"):
             raise SystemExit(f"{key} 不是需要确认的恢复事项")
         append({"op": "confirm", "key": key, "evidence": evidence.strip()})
+
+
+def set_check(key: str, why: str | None) -> None:
+    """The outcome of recomputing the trigger outside Scout (None = agrees), so that the reminder says what the
+    calculator says."""
+    with rec.locked():
+        it = ledger().get(key)
+        if it and not it["closed"] and it.get("check") != {"ok": not why, "why": why}:
+            append({"op": "check", "key": key, "why": why})
 
 
 def set_target(key: str, shares: float, net_value: float, price: float) -> None:
@@ -334,9 +489,8 @@ async def snapshot() -> dict:
         tid = a["key"].split(":")[1] if a["key"].startswith("sell:") else None
         t, day = by_id.get(tid), a["key"].rsplit(":", 1)[-1]
         bad = bool(t) and mixed(t, sold[t["id"]])     # still no single moment: the reminder stays, no share count
-        text = a["text"] + ("。持仓和卖出记录对不上，余仓待核：重跑 analyst_due" if bad else "")
         t = None if bad else t
-        due.append({"key": a["key"], "text": text, "mixed": bad, "trade_id": tid, "ticker": by_id[tid]["ticker"] if tid else "SPY",
+        due.append({"key": a["key"], "text": a["text"], "mixed": bad, "trade_id": tid, "ticker": by_id[tid]["ticker"] if tid else "SPY",
                     "trigger": day, "remaining": portfolio.metrics(t)["remaining"] if t else None,
                     "recorded": sum(x["shares"] for x in sold[t["id"]] if str(x["sold_on"]) > day) if t else None})
     rows = []

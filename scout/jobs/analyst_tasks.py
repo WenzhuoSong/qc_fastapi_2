@@ -18,6 +18,7 @@ import sys
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from scout.market_calendar import is_us_equity_trading_day
 
@@ -31,13 +32,27 @@ PAUSED = {"B 盘中": [(date(2026, 12, 21), None)]}
 WEEKLY = {"E 机会": date(2026, 12, 21)}
 
 
-# New York time by which a task has had its run for a session that has just closed (Singapore morning runs, winter clock)
-READY = {"A": time(9, 30), "C": time(20, 0), "W": time(20, 30), "E": time(21, 0)}
+SGT = ZoneInfo("Asia/Singapore")
+# The tasks run on Singapore's clock: when each should have its output, an hour or two after its slot. New York's side of it
+# moves with daylight saving, and a week that ends on Thursday still gets its Saturday runs.
+READY = {"C": time(9, 0), "W": time(9, 30), "E": time(10, 0), "H": time(12, 0), "F": time(12, 0)}
+
+
+def due_at(task: str, d: date) -> datetime:
+    """When `task` owes its output for New York session `d` (H and F: `d` is the weekend day in Singapore)."""
+    k = task[0]
+    if k not in READY:                                # A and B belong to the session itself
+        return datetime.combine(d, time(9, 30) if k == "A" else time(16, 0), ZoneInfo("America/New_York"))
+    if k in "CW":
+        d += timedelta(days=1)
+    elif k == "E":                                    # daily until it became weekly, then the Saturday after
+        d += timedelta(days=(5 - d.weekday()) if d >= WEEKLY["E 机会"] else 1)
+    return datetime.combine(d, READY[k], SGT)
 
 
 def pending(task: str, d: date, at: datetime | None) -> bool:
-    """Its slot for session `d` has not passed yet: neither done nor missed."""
-    return bool(at) and d == at.date() and at.time() < READY.get(task[0], time(9, 30))
+    """Its slot for `d` has not passed yet: neither done nor missed."""
+    return bool(at) and at < due_at(task, d)
 
 
 def owed(task: str, d: date) -> bool:
@@ -144,12 +159,13 @@ def report(today: date, days: int, at: datetime | None = None) -> tuple[str, lis
         cells = {k: ("待跑", False) if pending(k, d, at) and not v and owed(k, d) else label(k, d, v) for k, v in st.items()}
         lines.append(f"| {d} | " + " | ".join(c for c, _ in cells.values()) + " |")
         missed += [f"{d} {k}" + (f"（{c[2:]}）" if c[2:] else "") for k, (c, bad) in cells.items() if bad]
-    sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if d + timedelta(days=(5 - d.weekday()) % 7) < today
+    sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if (at or d + timedelta(days=(5 - d.weekday()) % 7) < today)
                    and d + timedelta(days=(5 - d.weekday()) % 7) >= TRACKED_FROM["weekends"]})
     weekend_count = 0
     for sat in sats:
         for k, v in weekend_status(sat).items():
-            if k.startswith("F") and sat + timedelta(days=1) >= today:
+            day = sat + timedelta(days=k.startswith("F"))
+            if not v and (pending(k, day, at) if at else day >= today):
                 continue
             weekend_count += 1
             lines.append(f"- {sat} 周末 {k}：{'✅' if v else '❌'}")
@@ -169,7 +185,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=10, help="New York trading days to look back (default 10)")
     ap.add_argument("--today", help="YYYY-MM-DD (New York; default today)")
     a = ap.parse_args(argv)
-    from zoneinfo import ZoneInfo
     at = None if a.today else datetime.now(ZoneInfo("America/New_York"))
     text, missed = report(at.date() if at else date.fromisoformat(a.today), a.days, at)
     print(text)
