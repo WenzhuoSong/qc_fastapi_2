@@ -7,8 +7,11 @@ the S&P 500 at the 2026-12-02 open with 13× its usual volume the day before).
 Flags only: they never change which stocks the detectors pick or what the forward test records. Shown on the
 signal board, the opportunity cards and the agent / analyst output, for the analyst's independent analysis.
 
-Sources: the stock's own merger filings (proxy / information statement, tender offer, the target's 14D-9), until
-an 8-K reports completion or delisting; otherwise target-side headlines ("buyout", "to be acquired" …), marked
+Sources: the stock's own merger filings (proxy / information statement, the target's 14D-9), until an 8-K reports
+completion or delisting. SC TO-T is left out: EDGAR lists it under the bidder too (Gilead buying Arcellx,
+2026-03-06), and the target of a tender offer files its own 14D-9. The daily research job reads only the research
+pool, so `refresh` fetches the filings of signal stocks outside it (SLAB, 2026-12: its merger proxy of March was
+never stored); otherwise target-side headlines ("buyout", "to be acquired" …), marked
 unverified. Index changes from headlines (S&P Dow Jones announces a week or two before the effective date).
 """
 from __future__ import annotations
@@ -18,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from scout import db
 
-MERGER_FORMS = {"PREM14A", "DEFM14A", "PREM14C", "DEFM14C", "SC 14D9", "SC TO-T"}
+MERGER_FORMS = {"PREM14A", "DEFM14A", "PREM14C", "DEFM14C", "SC 14D9"}
 DONE_ITEMS = ("2.01", "3.01")             # 8-K: acquisition completed / delisting notice
 MERGER_DAYS = 400                         # a deal rarely takes longer from the proxy to the close
 NEWS_MERGER_DAYS = 200
@@ -33,6 +36,18 @@ INDEX_RE = re.compile(
     r"|\b(S&P (500|MidCap 400|SmallCap 600)|Nasdaq-100) (addition|inclusion|deletion|rebalanc)", re.I)
 INDEX_DAYS = 21                           # announcement → effective date, with room
 _PREFILTER = ["%S&P%", "%Nasdaq-100%", "%buyout%", "%acquired%", "%to be bought%", "%private%", "%tender offer%"]
+
+
+NONE_ZH = "未发现（只查了 SEC 并购文件和新闻标题，仍须核对）"
+
+
+async def refresh() -> dict:
+    """Store the current SEC filings of every waiting forward-test signal, in the research pool or not."""
+    from scout import research_data
+
+    waiting = await db.fetch_all(
+        "SELECT DISTINCT ticker FROM scout.forward_trades WHERE role = 'signal' AND state = 'pending'")
+    return await research_data.refresh_filings(sorted(r["ticker"] for r in waiting))
 
 
 def merger_flag(filings: list[dict], headlines: list[dict], day: date) -> dict | None:

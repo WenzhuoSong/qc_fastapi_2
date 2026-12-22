@@ -84,7 +84,7 @@ class Monthly(unittest.TestCase):
 class Delivery(unittest.IsolatedAsyncioTestCase):
     async def test_entry_watch_deduplicated_board_last_day_and_stale_quotes(self):
         now = datetime(2026, 12, 31, 10, 0, tzinfo=MARKET_TZ)
-        row = dict(stage="candidate", verdict="前向验证中", label="测试", asof=date(2026, 12, 30),
+        row = dict(flags=None, stage="candidate", verdict="前向验证中", label="测试", asof=date(2026, 12, 30),
                    entry_lo=98, entry_hi=102, ticker="ABC", window=1)
         board = {"asof": row["asof"], "rows": [row, {**row, "ticker": "XYZ"}, {**row, "stage": "triggered"},
                                                {**row, "verdict": "否定"}, {**row, "asof": date(2026, 12, 29)}]}
@@ -96,6 +96,9 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["暂停新买原因"], "大盘避险")
             self.assertEqual([x["位置"] for x in result["待核信号"]], ["区内待复核", "待核报价"])
             self.assertEqual(result["待核信号"][0]["剩余交易日"], 1)
+            self.assertIn("仍须核对", result["待核信号"][0]["事件标记"])      # no flag is not a clean bill
+            del row["flags"]
+            self.assertEqual((await agent._entry_watch(now))["待核信号"][0]["事件标记"], "未核实")
             board["asof"] = date(2026, 12, 29)
             self.assertIn("待确认", await agent._entry_watch(now))
 

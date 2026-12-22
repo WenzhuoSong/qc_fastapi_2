@@ -58,17 +58,40 @@ async def _ensure_ciks(tickers: list[str]) -> dict[str, str]:
     return {t: have[t]["cik"] for t in tickers if t in have}
 
 
-async def sec_company(ticker: str, cik: str, asof: date, refetch: bool = False) -> dict:
+async def _store_filings(ticker: str, cik: str, asof: date) -> list[dict] | None:
+    """The company's filing index from EDGAR, stored; None when EDGAR gave nothing."""
     sub = await sec.submissions(cik)
     if not sub:
         await _quality(asof, "sec_submissions_missing", ticker, {"cik": cik})
-        return {"filings": 0, "facts": 0}
+        return None
     found = sec.filings(sub, ticker, cik)
     if found:
         await db.execute_many(
             "INSERT INTO scout.sec_filings (accession, ticker, cik, form, filed, report_date, items, url) "
             "VALUES (:accession, :ticker, :cik, :form, :filed, :report_date, :items, :url) ON CONFLICT (accession) DO NOTHING",
             found)
+    return found
+
+
+async def refresh_filings(tickers: list[str]) -> dict:
+    """Filing index only (no XBRL facts, no Yahoo) for a few stocks; one failure does not stop the others."""
+    asof = date.today()
+    ciks = await _ensure_ciks(tickers)
+    failed = [t for t in tickers if t not in ciks]
+    for t, cik in ciks.items():
+        try:
+            if await _store_filings(t, cik, asof) is None:
+                failed.append(t)
+        except Exception as exc:
+            logger.warning("SEC filings %s failed: %r", t, exc)
+            failed.append(t)
+    return {"stocks": len(tickers), "failed": sorted(failed)}
+
+
+async def sec_company(ticker: str, cik: str, asof: date, refetch: bool = False) -> dict:
+    found = await _store_filings(ticker, cik, asof)
+    if found is None:
+        return {"filings": 0, "facts": 0}
     latest_fact_filing = next((f["accession"] for f in found if f["form"] in FACT_FORMS), None)
     row = await db.fetch_one("SELECT facts_accession FROM scout.sec_companies WHERE ticker = :t", {"t": ticker})
     n_facts = 0

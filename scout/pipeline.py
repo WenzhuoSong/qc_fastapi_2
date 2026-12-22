@@ -271,6 +271,11 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
     except Exception as exc:
         logger.warning("forward record failed: %s", exc)
         summary["forward"] = f"failed: {type(exc).__name__}"
+    try:                               # merger filings of the waiting signals, before anyone reads the board
+        summary["signal_filings"] = await signal_flags.refresh()
+    except Exception as exc:
+        logger.warning("signal filings failed: %s", exc)
+        summary["signal_filings"] = f"failed: {type(exc).__name__}"
     try:                               # the user's holdings: system stop / target after this close
         managed = await portfolio.manage_open_trades()
         summary["trades_managed"] = managed
@@ -357,6 +362,13 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
         bets = opportunities.same_bets([(c.ticker, c.score) for c in top], idio[idio.index < asof], await bet_context(top))
     except Exception as exc:
         logger.warning("same-bet grouping failed: %s", exc)
+    try:                               # merger filings of today's cards, for their flags
+        from scout import research_data
+
+        summary["card_filings"] = await research_data.refresh_filings(sorted({c.ticker for c in top}))
+    except Exception as exc:
+        logger.warning("card filings failed: %s", exc)
+        summary["card_filings"] = f"failed: {type(exc).__name__}"
     saved = []
     for c in top:
         news = await context.load_news(c.ticker)

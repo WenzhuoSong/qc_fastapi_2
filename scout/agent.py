@@ -493,7 +493,7 @@ async def get_entry_watch() -> dict:
 
 
 async def _entry_watch(now):
-    from scout import market_filter, portfolio, signal_board
+    from scout import market_filter, portfolio, signal_board, signal_flags
     from scout.intraday import recent_regular_quote, sessions_since
     from scout.data.yahoo import latest_quotes
     from scout.market_calendar import us_equity_market_status
@@ -524,7 +524,7 @@ async def _entry_watch(now):
         out.append({"代码": r["ticker"], "规则": r["label"], "阶段": r["verdict"], "信号日": str(r["asof"]),
                     "区间": [lo, hi], "剩余交易日": left, "价格": price,
                     "报价时间美东": (q.get("time_et") if q else None) if live else f"{expected} 收盘",
-                    "位置": status, "事件标记": r.get("flags", "未核实")})
+                    "位置": status, "事件标记": (r["flags"] or signal_flags.NONE_ZH) if "flags" in r else "未核实"})
     out.sort(key=lambda x: ("区内" not in x["位置"], x["剩余交易日"], x["代码"]))
     return {"截至美东": now.isoformat(timespec="seconds"), "暂停新买原因": pause, "待核信号": out,
             "说明": "盘中 Yahoo 5 分钟线，余日含今天。其余时段用上次收盘，余日从下一交易日起。"

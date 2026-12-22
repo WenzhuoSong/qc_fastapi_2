@@ -1,6 +1,8 @@
 import unittest
 from datetime import date
+from unittest.mock import AsyncMock, patch
 
+from scout import research_data
 from scout import signal_flags as sf
 
 
@@ -28,6 +30,26 @@ class MergerFlagTests(unittest.TestCase):
     def test_rumor_labelled(self):
         news = [{"date": date(2026, 11, 17), "headline": "BILL Holdings Hits 52-Week High As TPG Eyes Buyout"}]
         self.assertEqual(sf.merger_flag([], news, date(2026, 11, 20))["kind"], "收购传闻")
+
+
+    def test_bidder_side_tender_offer_not_flagged(self):
+        gild = [{"form": "SC TO-T", "filed": date(2026, 3, 6), "items": None}]     # Gilead buying Arcellx
+        self.assertIsNone(sf.merger_flag(gild, [], date(2026, 12, 22)))
+        target = [{"form": "SC 14D9", "filed": date(2026, 3, 6), "items": None}]
+        self.assertEqual(sf.merger_flag(target, [], date(2026, 3, 10))["kind"], "收购中")
+
+
+class RefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waiting_signals_outside_the_research_pool_are_read(self):
+        store = AsyncMock(side_effect=[[{"form": "DEFM14A"}], None, RuntimeError("timeout"), []])
+        ciks = {"AAA": "1", "BBB": "2", "CCC": "3", "SLAB": "4"}
+        with patch.object(sf.db, "fetch_all", return_value=[{"ticker": t} for t in ("SLAB", "AAA", "BBB", "CCC", "NOCIK")]) as q, \
+                patch.object(research_data, "_ensure_ciks", return_value=ciks), \
+                patch.object(research_data, "_store_filings", store):
+            out = await sf.refresh()
+        self.assertIn("role = 'signal' AND state = 'pending'", q.call_args.args[0])
+        self.assertEqual([c.args[0] for c in store.call_args_list], ["AAA", "BBB", "CCC", "SLAB"])   # failures do not stop the rest
+        self.assertEqual(out, {"stocks": 5, "failed": ["BBB", "CCC", "NOCIK"]})
 
 
 class IndexFlagTests(unittest.TestCase):
