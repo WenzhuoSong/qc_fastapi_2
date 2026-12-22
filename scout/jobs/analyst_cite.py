@@ -166,10 +166,18 @@ def calculate(expression: str, pool) -> float:
         raise ValueError
     ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
+    def rounded(n: float) -> bool:
+        """An input as the note shows it (733.31 for 733.3077…): decimals and at least four significant digits, so a
+        short number cannot match by chance."""
+        whole, _, dec = repr(n).partition(".")
+        return dec not in ("", "0") and len((whole + dec).lstrip("0")) >= 4 and \
+            any(abs(n - v) <= .5 * 10 ** -len(dec) + 1e-9 for v in pool)
+
     def visit(node):
         if isinstance(node, ast.Constant) and type(node.value) in (float, int):
             n = float(node.value)
-            if math.isfinite(n) and (n in (0, 1, 100) or any(math.isclose(n, v, abs_tol=1e-8) for v in pool)):
+            if math.isfinite(n) and (n in (0, 1, 100) or any(math.isclose(n, v, abs_tol=1e-8) for v in pool)
+                                     or rounded(n)):
                 return n
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             return visit(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)

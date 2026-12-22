@@ -405,6 +405,14 @@ class PartsTests(unittest.TestCase):
 
 
 class SourceMatchTests(unittest.TestCase):
+    def test_computed_numbers_accept_inputs_as_displayed_but_not_wrong_or_short_ones(self):
+        from scout.jobs.analyst_cite import calculate
+        pool = (731.48, 733.3077054881294, 0.2513)
+        self.assertAlmostEqual(calculate("731.48/733.31-1", pool), -0.0024955, 6)
+        for bad in ("731.48/733.41-1", "731.48/733-1", "731.48*0.25"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                calculate(bad, pool)
+
     def test_numbers_scattered_over_a_long_page_do_not_verify_a_quote(self):
         page = ("Revenue attributable to equipment operations increased during fiscal 2026 to 4,137 million dollars. "
                 + "Filler sentence about nothing. " * 400 + "Unrelated figure 5,290 here.")
