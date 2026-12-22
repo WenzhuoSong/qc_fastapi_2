@@ -75,7 +75,8 @@ IFRS_METRICS: dict[str, tuple[str, ...]] = {
     "inventory": ("Inventories",),
 }
 FILING_FORMS = {"8-K", "8-K/A", "10-K", "10-K/A", "10-Q", "10-Q/A", "4", "S-1", "S-3", "424B5", "424B3",
-                "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "DEF 14A", "6-K", "20-F"}
+                "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "DEF 14A", "6-K", "20-F",
+                "PREM14A", "DEFM14A", "PREM14C", "DEFM14C", "SC 14D9", "SC TO-T"}   # merger filings: signal_flags
 
 
 async def _get(url: str) -> dict | None:

@@ -215,12 +215,28 @@ ALSO = ("b0/sharadar_replay",)
 def purge(root: Path = ROOT, keep: tuple[str, ...] = KEEP, also: tuple[str, ...] = ALSO) -> list[Path]:
     """Delete every local copy and every result derived from it (licence: within 30 days of the
     subscription ending); returns what was deleted."""
-    exports = root.parent
+    root = Path(root).absolute()
+    if (root.name != "sharadar" or root.parent.name != "exports"
+            or root.is_symlink() or root.parent.is_symlink()):
+        raise ValueError("purge requires a non-symlink exports/sharadar directory")
+    exports = root.parent.resolve()
+    if any(Path(name).name != name or name in (".", "..") for name in keep):
+        raise ValueError("purge keep entries must be directory basenames")
+    for name in also:
+        relative = Path(name)
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+            raise ValueError("purge extra paths must stay inside exports")
     targets = [p for p in sorted(exports.iterdir()) if p.name not in keep] if exports.exists() else []
     targets += [exports / a for a in also]
+    # Validate every destination before deleting anything, including paths under kept directories.
+    for path in targets:
+        if not path.is_symlink() and not path.resolve().is_relative_to(exports):
+            raise ValueError("purge destination escapes exports")
+        if path.parent.resolve() != exports and not path.parent.resolve().is_relative_to(exports):
+            raise ValueError("purge destination parent escapes exports")
     gone = []
     for path in targets:
-        if path.exists():
-            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        if path.exists() or path.is_symlink():
+            shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
             gone.append(path)
     return gone

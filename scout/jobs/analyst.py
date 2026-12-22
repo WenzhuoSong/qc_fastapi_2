@@ -26,7 +26,7 @@ OUT = Path("journal/data")
 EXCLUDED = {"research_company", "research_views", "get_ai_insight", "get_price_map", "get_fundamentals"}
 
 PACKS = {
-    "daily": (("get_todo", {}), ("get_my_rules", {}), ("get_holdings", {}), ("get_market_read", {}), ("get_market_memory", {}),
+    "daily": (("get_todo", {}), ("get_my_rules", {}), ("get_holdings", {}), ("get_entry_watch", {}), ("get_market_read", {}), ("get_market_memory", {}),
               ("get_sectors", {}), ("get_calendar", {}), ("get_prediction_markets", {}), ("get_briefs", {"kind": "b0_rank"}),
               ("get_briefs", {"kind": "eod"}), ("get_trade_journal", {"limit": 10})),
     "weekly": (("get_todo", {}), ("get_my_rules", {}), ("get_holdings", {}), ("get_trade_journal", {"limit": 30}), ("get_market_memory", {}),
@@ -67,7 +67,18 @@ async def run(pack: str, args: list[str]) -> Path:
         sizes.append(f"{label} {len(json.dumps(out[label], ensure_ascii=False, default=str)) // 1000}k {time.monotonic() - t0:.1f}s")
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"{pack}{'_' + args[0].upper() if pack in ('ticker',) else ''}_{date.today()}.json"
-    path.write_text(json.dumps({"pack": pack, "args": args, "made": datetime.now().astimezone().isoformat(timespec="seconds"), **out}, ensure_ascii=False, default=str, indent=1))
+    if pack == "tool":
+        import re
+        name = re.sub("[^A-Za-z0-9_]", "_", args[0])[:64]
+        path = OUT / f"tool_{name}_{datetime.now():%Y-%m-%d_%H%M%S_%f}.json"
+    made = datetime.now().astimezone()
+    payload = json.dumps({"pack": pack, "args": args, "made": made.isoformat(timespec="seconds"), **out},
+                         ensure_ascii=False, default=str, indent=1)
+    if pack != "tool":
+        # Keep the dated alias for scheduled readers and retain the actual evidence used by the note.
+        path.write_text(payload, encoding="utf-8")
+        path = path.with_name(f"{path.stem}_{made:%H%M%S_%f}.json")
+    path.write_text(payload, encoding="utf-8")
     print(path)
     print("\n".join(sizes))
     return path

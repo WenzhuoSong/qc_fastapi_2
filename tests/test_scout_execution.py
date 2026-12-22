@@ -76,6 +76,23 @@ class Monthly(unittest.TestCase):
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
+    async def test_entry_watch_deduplicated_board_last_day_and_stale_quotes(self):
+        now = datetime(2026, 12, 31, 10, 0, tzinfo=MARKET_TZ)
+        row = dict(stage="candidate", verdict="前向验证中", label="测试", asof=date(2026, 12, 30),
+                   entry_lo=98, entry_hi=102, ticker="ABC", window=1)
+        board = {"asof": row["asof"], "rows": [row, {**row, "ticker": "XYZ"}, {**row, "stage": "triggered"},
+                                               {**row, "verdict": "否定"}, {**row, "asof": date(2026, 12, 29)}]}
+        q = dict(last=100, stale=False, time_et="12-31 09:55")
+        with patch("scout.signal_board.load", return_value=board), patch.object(mf, "current", return_value=OFF), \
+             patch.object(portfolio, "get_settings", return_value={}), patch("scout.data.yahoo.latest_quotes",
+                   return_value={"ABC": q, "XYZ": {**q, "time_et": "12-31 09:15"}}):
+            result = await agent._entry_watch(now)
+            self.assertEqual(result["暂停新买原因"], "大盘避险")
+            self.assertEqual([x["位置"] for x in result["待核信号"]], ["区内待复核", "待核报价"])
+            self.assertEqual(result["待核信号"][0]["剩余交易日"], 1)
+            board["asof"] = date(2026, 12, 29)
+            self.assertIn("待确认", await agent._entry_watch(now))
+
     async def test_live_requires_completed_close_and_unknown_blocks(self):
         with patch.object(mf, "completed", return_value=END), patch("scout.db.fetch_all", return_value=[
                 {"date": d, "close": 100} for d in DATES[:-1]]):

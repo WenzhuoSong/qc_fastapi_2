@@ -412,6 +412,10 @@ async def get_map(ticker: str, refresh: bool = False, before: date | None = None
     if not pm:
         return None
     pm.update(version=MAP_VERSION, asof=str(feat["date"]), computed_at=datetime.now(timezone.utc).isoformat(timespec="minutes"))
+    from scout.config import get_scout_settings
+
+    if get_scout_settings().scout_db_read_only:     # prod_read inspection: compute, never store
+        return pm
     await db.execute(
         "INSERT INTO scout.price_levels (ticker, asof, version, payload) VALUES (:t, :d, :v, CAST(:p AS JSONB)) "
         "ON CONFLICT (ticker, asof, version) DO UPDATE SET payload = EXCLUDED.payload, created_at = now()",

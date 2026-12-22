@@ -58,7 +58,7 @@ class DayAndCardTests(unittest.TestCase):
 
 
 class ThesisAlertTests(unittest.TestCase):
-    def test_the_users_invalidation_is_reported_once_and_is_not_a_sell(self):
+    def test_archived_user_price_line_never_triggers_a_review_or_sale(self):
         from scout import portfolio
 
         bars = [{"date": date(2026, 10, 29), "close": 75.5}, {"date": date(2026, 10, 30), "close": 71.5}]
@@ -68,9 +68,10 @@ class ThesisAlertTests(unittest.TestCase):
         with patch.object(portfolio.db, "fetch_all", AsyncMock(return_value=bars)), \
              patch.object(portfolio.db, "execute", AsyncMock()) as saved:
             msgs = asyncio.run(portfolio.manage_trade(t))
-        self.assertTrue(any("证伪条件触发" in m and "不是卖出信号" in m for m in msgs))
+        self.assertFalse(any("证伪条件触发" in m for m in msgs))
         plan = saved.await_args.args[1]["p"]
-        self.assertIn('"broken_on": "2026-10-30"', plan)
+        self.assertNotIn('"broken_on"', plan)
+        self.assertIn('"falsify_price"', plan)
 
 
 class CallbackTests(unittest.TestCase):

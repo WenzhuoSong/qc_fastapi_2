@@ -65,6 +65,8 @@ def exits(card: dict, close: float, cost: float | None, today: date, closes: lis
             out.append({"exit": 2 if name == "乐观价值" else 3,
                         "text": f"{t} {label}：收盘 {close:.2f} 自 {run} 起高于{name} {level:.2f}（{money}）→ {act}"})
             break
+    if card.get("backfilled"):
+        return out
     if card.get("kpi_failed"):
         out.append({"exit": 4, "text": f"{t} 很难兑现：财报经营指标两项以上未达标（{money}）→ {act}"})
     if card.get("deadline") and today > card["deadline"]:

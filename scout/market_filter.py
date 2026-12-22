@@ -25,7 +25,7 @@ MONTHS = 10
 def _month_end(dates: list[date], t: int) -> bool:
     """Whether session t is the last of its month (the last session asks the trading calendar)."""
     d = dates[t]
-    return d.day >= 24 and is_us_equity_trading_day(d) and next_us_equity_trading_day(d).month != d.month
+    return d.day >= 24 and is_month_end(d)
 
 
 def completed(now: datetime | None = None) -> date:
@@ -143,36 +143,49 @@ def month_end_watch(dates: list[date], closes: list[float], today: date) -> dict
     sigma = math.sqrt(sum((r - mu) ** 2 for r in rets) / (len(rets) - 1))
     close = float(closes[-1])
     gap = close / bar - 1
+    if not math.isfinite(sigma) or sigma <= 0:
+        return None
     z = gap / (sigma * math.sqrt(left))
     if abs(z) > WATCH_SIGMAS:
         return None
     return {"bar": bar, "close": close, "gap": gap, "z": z, "sigma": sigma, "left": left, "month_end": end,
-            "act_on": next_us_equity_trading_day(end), "below": close < bar}
+            "state": summary(dates, closes), "act_on": next_us_equity_trading_day(end), "below": close < bar}
+
+
+def outcomes(bar, act, state):
+    """Cover both prior regimes. Use the underlying values for the comparison, never the display rounding."""
+    if not state:
+        return "原过滤状态未知，核验连续月末数据与原订单，暂停新买，不据此执行。"
+    if state["off"]:
+        return (f"低于 {bar:.4f} → 维持避险，暂停新买，核对未清余仓；"
+                f"等于或高于 → 恢复正常，{act:%m-%d} 开盘核对核心 SPY 买回、原挂单和现金。")
+    return (f"低于 {bar:.4f} → 转避险，{act:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；"
+            "等于或高于 → 维持正常，不触发调仓。")
 
 
 def watch_text(w: dict) -> str:
-    return (f"⚠️ 月末过滤临近：SPY 最新收盘 {w['close']:.2f}，{'低于' if w['below'] else '高于'}月末过滤线 {w['bar']:.2f} "
-            f"{abs(w['gap']) * 100:.1f}%（{w['z']:+.1f} 个剩余期波动），本月还剩 {w['left']} 个交易日。"
-            f"{w['month_end']:%m-%d} 收盘低于 {w['bar']:.2f} → 转避险，{w['act_on']:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；"
-            f"收在线上 → 不变。过滤线按 Scout 复权收盘（规则检验的口径）。")
+    return (f"⚠️ 月末过滤临近：SPY 最新收盘 {w['close']:.2f}，月末过滤线 {w['bar']:.4f}，"
+            f"偏离 {w['gap']:+.2%}（{w['z']:+.1f} 个剩余期波动），还剩 {w['left']} 个交易日。"
+            f"{w['month_end']:%m-%d} 复权收盘" + outcomes(w["bar"], w["act_on"], w["state"]))
 
 
 DAY_BAND = 0.015       # on the month-end session, push the live gap once when SPY is within this of the bar
 
 
 def is_month_end(day: date) -> bool:
-    return next_us_equity_trading_day(day).month != day.month
+    return is_us_equity_trading_day(day) and next_us_equity_trading_day(day).month != day.month
 
 
-def day_text(price: float, bar: float, day: date) -> str | None:
+def day_text(price: float, bar: float, day: date, state: dict | None) -> str | None:
     """Month-end session, afternoon: the live price against the bar (the close decides, not this price)."""
+    if not is_month_end(day) or not valid(price) or not valid(bar):
+        return None
     gap = price / bar - 1
     if abs(gap) > DAY_BAND:
         return None
     act = next_us_equity_trading_day(day)
-    return (f"⚠️ 今天是月末：SPY 现价 {price:.2f}，月末过滤线 {bar:.2f}（{gap * 100:+.2f}%）。今天收盘决定："
-            f"收盘低于 {bar:.2f} → 转避险，{act:%m-%d} 开盘核心 SPY 卖出转现金、暂停新买；收在线上 → 不变。"
-            f"现价不算数，以 Scout 收盘后的结果为准；离线 0.1% 以内时先核对官方收盘。")
+    return (f"⚠️ 今天是月末：SPY 现价 {price:.2f}，月末过滤线 {bar:.4f}（{gap:+.2%}）。今天复权收盘"
+            + outcomes(bar, act, state) + "盘中只预警，收盘后核实复权、除息和原始精度再判定。")
 
 
 async def watch_now() -> dict | None:

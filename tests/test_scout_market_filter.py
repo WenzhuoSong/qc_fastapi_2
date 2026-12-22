@@ -65,10 +65,13 @@ class MonthEndWatchTests(unittest.TestCase):
         w = market_filter.month_end_watch(days, closes, date(2026, 12, 23))
         self.assertIsNotNone(w)
         self.assertEqual(w["month_end"], date(2026, 12, 31))
-        self.assertEqual(w["left"], 5)                                # 24 (half day), 26, 29, 30, 31; 25 is a holiday
+        self.assertEqual(w["left"], 5)                                # 24 (half day), 28, 29, 30, 31; 25 is a holiday
         self.assertEqual(w["act_on"], date(2027, 1, 4))
         self.assertTrue(w["below"])
-        self.assertIn("01-04 开盘核心 SPY 卖出", market_filter.watch_text(w))
+        self.assertIn("01-04 开盘核心 SPY 卖出", market_filter.watch_text({**w, "state": {"off": False}}))
+        self.assertIn("买回", market_filter.watch_text({**w, "state": {"off": True}}))
+        self.assertIn("未知", market_filter.watch_text({**w, "state": None}))
+        self.assertIsNone(market_filter.month_end_watch(days, [700.] * len(days), days[-1]))
 
     def test_silent_too_early_on_the_month_end_and_far_away(self):
         days, closes = self.series(700.0, end=date(2026, 12, 14))
@@ -83,7 +86,10 @@ class MonthEndWatchTests(unittest.TestCase):
     def test_month_end_session_live_gap(self):
         self.assertTrue(market_filter.is_month_end(date(2026, 12, 31)))
         self.assertFalse(market_filter.is_month_end(date(2026, 12, 30)))
-        text = market_filter.day_text(731.0, 733.31, date(2026, 12, 31))
+        text = market_filter.day_text(731.0, 733.31, date(2026, 12, 31), {"off": False})
         self.assertIn("-0.32%", text)
+        self.assertIn("恢复正常", market_filter.day_text(733.31, 733.31, date(2026, 12, 31), {"off": True}))
+        self.assertIn("状态未知", market_filter.day_text(733.31, 733.31, date(2026, 12, 31), None))
+        self.assertIsNone(market_filter.day_text(733.31, 733.31, date(2026, 12, 30), {"off": True}))
         self.assertIn("01-04 开盘核心 SPY 卖出", text)
-        self.assertIsNone(market_filter.day_text(760.0, 733.31, date(2026, 12, 31)))
+        self.assertIsNone(market_filter.day_text(760.0, 733.31, date(2026, 12, 31), {"off": False}))

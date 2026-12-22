@@ -9,13 +9,16 @@ agent (`get_screens('board')`). Descriptive bookkeeping: nothing here is a recom
 """
 from __future__ import annotations
 
+import logging
 from bisect import bisect_right
 from datetime import date, timedelta
 
 from scout import db, learned
 from scout.universe import BENCHMARK
 
-DONE_DAYS = 45                    # closed signals stay on the board this many calendar days
+logger = logging.getLogger(__name__)
+
+DONE_DAYS = 45                   # closed signals stay on the board this many calendar days
 STAGES = {"candidate": "候选区", "triggered": "触发区", "done": "完成区"}
 STAGE_NOTE = {"candidate": "信号已出现，等价格进入买入区（规则的触发窗口内）",
               "triggered": "已在买入区成交，按规则的止损 / 目标 / 持有上限跟踪",
@@ -115,6 +118,14 @@ async def load(today: date | None = None) -> dict:
         r["close"] = closes.get(r["ticker"])
         r["verdict"] = status.get(r["detector"], "未检验")
         r["text"] = describe(r, r["close"], dates, asof)
+    try:                                   # display only: 收购中 / 指数调整日 (signal_flags)
+        from scout import signal_flags
+
+        fl = await signal_flags.flags([(r["ticker"], r["asof"]) for r in rows])
+        for r in rows:
+            r["flags"] = fl.get((r["ticker"], r["asof"]))
+    except Exception as exc:
+        logger.warning("signal flags failed: %s", exc)
     order = list(STAGES)
     # within a stage, rules the knowledge base rejected go last: their signals are a record, not ideas
     rows.sort(key=lambda r: (order.index(r["stage"]), r["verdict"] in ("否定", "已失效"), -r["asof"].toordinal(), r["ticker"]))

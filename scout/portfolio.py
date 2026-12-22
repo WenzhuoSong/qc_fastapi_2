@@ -234,13 +234,7 @@ async def manage_trade(t: dict) -> list[str]:
                             "先确认这不是想把亏的赚回来")
     stop, _, changed = levels.manage(plan, [b["date"] for b in bars], [b["close"] for b in bars], asof)
     msgs += changed
-    th = plan.get("thesis") or {}
-    if th.get("falsify_price") and bars and not th.get("broken_on"):     # the user's own invalidation, not a sell signal
-        c, lvl = bars[-1]["close"], th["falsify_price"]
-        if (c < lvl) if th.get("falsify_below", True) else (c > lvl):
-            th["broken_on"] = asof.isoformat()
-            msgs.append(f"你写的证伪条件触发：收盘 {c:.2f} {'跌破' if th.get('falsify_below', True) else '涨破'} {lvl:.2f}"
-                        f"（{th.get('falsification') or ''}）。这不是卖出信号，持仓仍按回落 20% 管理；请重新审视买入理由")
+    # Legacy user price lines are archival only. They cannot trigger a review or an exit.
     # ch. 43 of Edwards & Magee, stick to your guns: an outstanding sell signal is repeated on its 2nd and 5th session
     due = position_risk.adherence({**t, "plan": plan}, [], asof).get("signal")
     if due and due["sessions"] in (2, 5):

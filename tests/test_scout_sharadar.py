@@ -23,7 +23,7 @@ class SharadarTests(unittest.TestCase):
             return httpx.Response(200, content=buf.getvalue())
 
         with tempfile.TemporaryDirectory() as d, httpx.Client(transport=httpx.MockTransport(handler)) as c:
-            root = Path(d)
+            root = Path(d) / "exports" / "sharadar"
             entry = sharadar.download("secret-key", "t", root=root, client=c)
             self.assertEqual(seen, [("api.sharadar.com", "secret-key"), ("files.example.com", None)])
             self.assertNotIn("secret-key", str(entry))

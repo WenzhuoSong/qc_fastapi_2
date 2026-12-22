@@ -350,9 +350,24 @@ async def triage(items: list[dict]) -> bool:
 
 # ── buy ideas ──
 
+def recent_regular_quote(q, now):
+    """Yahoo time_et labels the start of a 5m bar. Reject same-day premarket, future and old bars."""
+    from scout.market_calendar import MARKET_OPEN, us_equity_market_status
+    from scout.market_filter import valid
+    if not q or q.get("stale", True) or not valid(q.get("last")) or not us_equity_market_status(now).is_open:
+        return False
+    now = now.astimezone(ET)
+    try:
+        stamp = datetime.strptime(f"{now.year}-{q['time_et']}", "%Y-%m-%d %H:%M").replace(tzinfo=ET)
+    except (KeyError, ValueError):
+        return False
+    return (stamp.date() == now.date() and stamp.time() >= MARKET_OPEN
+            and 0 <= (now - stamp).total_seconds() <= 15 * 60)
+
+
 def opportunity_events(o: dict, price: float, today: date, trigger_window: int, live: bool) -> list[tuple[str, str]]:
     """(kind, text) for one card still waiting for its entry, at `price`."""
-    if o["status"] != "new" or sessions_since(o["asof"], today) > trigger_window:
+    if o["status"] != "new" or today <= o["asof"] or sessions_since(o["asof"], today) > trigger_window:
         return []
     if price <= o["stop"]:
         return [("opp_void", f"跌破规则止损位 {o['stop']:.2f}（还没到入场），这条机会的前提可能已经失效，不要再按它买入")]
@@ -382,7 +397,7 @@ async def buy_alerts(quotes: dict, settings: dict, today: date) -> tuple[list[di
             "FROM scout.opportunities WHERE status = 'new'"):
         det = rules.get(o["primary_detector"])
         q = quotes.get(o["ticker"])
-        if not det or not det.live or o["primary_detector"] in quiet or not q or q["stale"]:
+        if not det or not det.live or o["primary_detector"] in quiet or not recent_regular_quote(q, datetime.now(ET)):
             continue
         for kind, text in opportunity_events(o, q["last"], today, det.trigger_window, True):
             mid = (o["entry_lo"] + o["entry_hi"]) / 2
@@ -630,7 +645,8 @@ async def run(push: bool = True, force: bool = False) -> dict:
             if phase == "afternoon" and datetime.now(ET).hour >= 14 and market_filter.is_month_end(today):
                 bar = await market_filter.bar_for(today)
                 q = (await latest_quotes(["SPY"], today)).get("SPY") or {}
-                body = market_filter.day_text(q["last"], bar, today) if bar and q.get("last") and not q.get("stale") else None
+                body = (market_filter.day_text(q["last"], bar, today, await market_filter.current())
+                        if bar and recent_regular_quote(q, datetime.now(ET)) else None)
                 if body:
                     urgent[f"filter_day:{today}"] = await execution.deliver(f"filter_day:{today}", body, kind="filter_day")
         except Exception as exc:

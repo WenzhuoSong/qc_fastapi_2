@@ -801,7 +801,7 @@ def citation_items(fmt: str, note: Path, text: str, run_id: str) -> list[Item]:
         from scout.jobs import analyst_verify
 
         ok, why = analyst_verify.status(run_id, note, text)
-        out.append(Item("独立复核：本节决策论断已由独立 agent 复核", ok, why, excusable=False))
+        out.append(Item("独立复核：本节逐条复核记录及文件一致（身份未认证）", ok, why, excusable=False))
     return out
 
 

@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from scout import conditional_rates, db, knowledge, portfolio, universe
+from scout import conditional_rates, db, knowledge, portfolio, signal_flags, universe
 from scout.opportunities import same_bet_text
 from scout.config import get_scout_settings
 
@@ -217,6 +217,8 @@ def render_card(o: dict, settings: dict | None = None, *, rejected: bool = False
     bet = same_bet_text(ev.get("same_bet"), o["ticker"])
     if bet:
         lines.append(f"🔗 {esc(bet)}")
+    if ev.get("signal_flags"):
+        lines.append(f"🏷 {esc(signal_flags.text(ev['signal_flags']))}")
     if th.get("thesis"):
         lines.append(f"\n📌 {esc(th['thesis'])}")
     for c in th.get("catalysts") or []:

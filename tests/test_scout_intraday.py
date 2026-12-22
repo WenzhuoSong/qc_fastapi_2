@@ -22,6 +22,13 @@ class SessionCountTests(unittest.TestCase):
 
 
 class OpportunityEventTests(unittest.TestCase):
+    def test_quote_age_and_signal_day(self):
+        now = datetime(2026, 11, 5, 10, 20, tzinfo=ET)
+        self.assertTrue(intraday.recent_regular_quote(QUOTE, now))
+        for stamp in ["11-05 10:00", "11-05 10:25", "11-04 10:20", "11-05 09:25"]:
+            self.assertFalse(intraday.recent_regular_quote({**QUOTE, "time_et": stamp}, now))
+        self.assertFalse(intraday.opportunity_events(OPP, 415., OPP["asof"], 3, True))
+
     def test_entry_zone_and_void_inside_the_window_only(self):
         today = date(2026, 10, 27)
         self.assertEqual(intraday.opportunity_events(OPP, 415.0, today, 3, live=True)[0][0], "opp_zone")

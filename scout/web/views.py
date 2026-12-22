@@ -286,6 +286,10 @@ def opp_card(o: dict, settings: dict | None = None, rejected: bool = False, mfil
 
     bet = same_bet_text(ev.get("same_bet"), o["ticker"])
     bet_html = f"<div class='small warn'>🔗 {e(bet)}</div>" if bet else ""
+    if ev.get("signal_flags"):
+        from scout import signal_flags
+
+        bet_html += f"<div class='small warn'>🏷 {e(signal_flags.text(ev['signal_flags']))}</div>"
     plan = plan_text(o, settings, mfilter, is_live(o["primary_detector"]) and not rejected)
     sizing = (f"<div class='small'>👉 {e(plan)}" + (f" · <a href='/trades?opp={e(o['id'])}'>记录入场</a>" if plan.startswith("按你的计划可以") else "")
               + "</div>") if plan else ""
@@ -1440,6 +1444,7 @@ def _verdict_chip(verdict: str) -> str:
 
 def signal_board_panel(board: dict) -> str:
     from scout import signal_board as sb
+    from scout import signal_flags as sb_flags
 
     if not board["rows"]:
         return "<p class='muted'>还没有规则信号。</p>"
@@ -1455,7 +1460,9 @@ def signal_board_panel(board: dict) -> str:
         out.append(table(["代码", "规则", "检验", "信号日", "买入区", "止损", "目标", "收盘", "状态"], [
             [tlink(r["ticker"]), e(r["label"]), _verdict_chip(r["verdict"]), f"{r['asof']:%m-%d}",
              f"{r['entry_lo']:.2f}–{r['entry_hi']:.2f}", f"{r['stop']:.2f}", f"{r['target1']:.2f}",
-             f"{r['close']:.2f}" if r.get("close") else "—", e(r["text"])] for r in rows]))
+             f"{r['close']:.2f}" if r.get("close") else "—",
+             e(r["text"]) + (f"<div class='small warn'>🏷 {e(sb_flags.text(r['flags']))}</div>" if r.get("flags") else "")]
+            for r in rows]))
     return "".join(out)
 
 

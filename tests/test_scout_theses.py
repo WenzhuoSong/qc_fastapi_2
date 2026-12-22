@@ -43,6 +43,10 @@ class ExitTests(unittest.TestCase):
     def test_backfilled_cards_never_fire_a_level(self):
         self.assertEqual(theses.exits(dict(CARD, backfilled=True), 155.0, 100.0, W, series(100, 155)), [])
 
+    def test_retrospective_card_does_not_fire_on_deadline_or_kpi(self):
+        card = dict(CARD, backfilled=True, kpi_failed=True, deadline=date(2026, 1, 1))
+        self.assertEqual(theses.exits(card, 90, 100, W, series(90)), [])
+
     def test_enabled_exits_sell(self):
         with patch.object(theses, "ENFORCE", True):
             self.assertIn("按方案卖出", theses.exits(CARD, 125.0, 100.0, W, series(100, 125))[0]["text"])

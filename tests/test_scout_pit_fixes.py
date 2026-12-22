@@ -61,14 +61,55 @@ class PurgeTests(unittest.TestCase):
         from scout.data import sharadar
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "sharadar"
-            for p in (root, Path(tmp) / "ml", Path(tmp) / "research_runs", Path(tmp) / "research_data",
-                      Path(tmp) / "b0" / "2026-10-28", Path(tmp) / "b0" / "sharadar_replay"):
+            exports = Path(tmp) / "exports"
+            root = exports / "sharadar"
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("must remain")
+            for p in (root, exports / "ml", exports / "research_runs", exports / "research_data",
+                      exports / "b0" / "2026-10-28", exports / "b0" / "sharadar_replay"):
                 p.mkdir(parents=True)
             gone = sharadar.purge(root)
             self.assertEqual({p.name for p in gone}, {"sharadar", "ml", "research_runs", "sharadar_replay"})
-            self.assertTrue((Path(tmp) / "research_data").exists())     # public academic data stays
-            self.assertTrue((Path(tmp) / "b0" / "2026-10-28").exists())  # exports from Scout's own database stay
+            self.assertTrue((exports / "research_data").exists())     # public academic data stays
+            self.assertTrue((exports / "b0" / "2026-10-28").exists())  # exports from Scout's own database stay
+            self.assertEqual(outside.read_text(), "must remain")
+
+    def test_purge_rejects_arbitrary_root_without_deleting_siblings(self):
+        from scout.data import sharadar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "unrelated"
+            root.mkdir()
+            sibling = Path(tmp) / "keep.txt"
+            sibling.write_text("safe")
+            with self.assertRaises(ValueError):
+                sharadar.purge(root)
+            self.assertTrue(root.exists())
+            self.assertEqual(sibling.read_text(), "safe")
+
+    def test_purge_rejects_traversal_before_any_deletion(self):
+        from scout.data import sharadar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "exports" / "sharadar"
+            root.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                sharadar.purge(root, also=("../outside",))
+            self.assertTrue(root.exists())
+
+    def test_purge_rejects_kept_symlink_escape(self):
+        from scout.data import sharadar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "exports" / "sharadar"
+            root.mkdir(parents=True)
+            outside = Path(tmp) / "outside"
+            (outside / "sharadar_replay").mkdir(parents=True)
+            (root.parent / "b0").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                sharadar.purge(root)
+            self.assertTrue(root.exists())
+            self.assertTrue((outside / "sharadar_replay").exists())
 
 
 if __name__ == "__main__":

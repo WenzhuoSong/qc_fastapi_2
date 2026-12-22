@@ -70,6 +70,13 @@ class ClauseTests(Env):
         self.assertIn("不能给出动作", cite.check_clause("乐观值 532 [假设:净利率 13.6%，默认:16.6%] → 按方案卖出", {}))
         self.assertIsNone(cite.check_clause("乐观值 532 [假设:净利率 13.6%，默认:16.6%] → 需复核，不是卖出", {}))
 
+    def test_wrong_calculations_or_self_reference_are_not_evidence(self):
+        (self.j / "note.md").write_text("目标 777.77")
+        self.assertIsNotNone(cite.check_clause("目标 777.77 [数据:note.md]", {}))
+        for value, expr in [("999.99", "随便"), ("+5.9%", "622.73/662-1"), ("777.77", "777.77+0"),
+                            ("1.23", "662/0"), ("1.23", "662/622.73")]:
+            self.assertIsNotNone(cite.check_clause(f"变动 {value} [推算:{expr} ← 数据:tool_holdings.json]", {}))
+
     def test_pending_must_say_what_was_searched(self):
         self.assertTrue(cite.check_block("财报日：待确认", {}))
         self.assertEqual(cite.check_block("财报日：待确认（已查 EDGAR 与 IR 页面，未公告）", {}), [])
@@ -112,7 +119,7 @@ class VerifyTests(Env):
         self.assertEqual(len(claims), 2)
         with self.assertRaises(SystemExit):
             ver.record("R1", "F", note, None, [{"n": 1, "ok": True}], "verifier-1", fetched={})
-        row = ver.record("R1", "F", note, None, [{"n": 1, "ok": True}, {"n": 2, "ok": True}], "verifier-1", fetched={})
+        row = ver.record("R1", "F", note, None, [{"n": 1, "ok": True, "why": "tool_holdings.json 收盘及成本"}, {"n": 2, "ok": True, "why": "tool_holdings.json 止损"}], "verifier-1", fetched={})
         self.assertTrue(row["ok"])
         sec = ver.section_of(note, None)
         self.assertEqual(ver.status("R1", note, sec), (True, ""))
@@ -121,10 +128,21 @@ class VerifyTests(Env):
         self.assertFalse(ok)
         self.assertIn("改过", why)
 
+    def test_verification_requires_boolean_evidence_and_unchanged_file(self):
+        note = self.j / "2026-12-22-DE.md"
+        note.write_text(NOTE)
+        answers = [{"n": n, "ok": True, "why": "tool_holdings.json 止损和成本"} for n in (1, 2)]
+        for delta in ({"ok": "false"}, {"why": ""}, {"n": 2}):
+            with self.assertRaises(SystemExit):
+                ver.record("R1", "F", note, None, [{**answers[0], **delta}, answers[1]], "reader", fetched={})
+        ver.record("R1", "F", note, None, answers, "reader", fetched={})
+        next((self.j / "verify").glob("*.json")).write_text("{}")
+        self.assertFalse(ver.status("R1", note, ver.section_of(note, None))[0])
+
     def test_a_failed_source_recheck_fails_the_record(self):
         note = self.j / "2026-12-22-DE.md"
         note.write_text(NOTE, encoding="utf-8")
-        row = ver.record("R1", "F", note, None, [{"n": 1, "ok": True}, {"n": 2, "ok": True}], "v", fetched={"S1": "unreachable"})
+        row = ver.record("R1", "F", note, None, [{"n": 1, "ok": True, "why": "tool_holdings.json 收盘及成本"}, {"n": 2, "ok": True, "why": "tool_holdings.json 止损"}], "v", fetched={"S1": "unreachable"})
         self.assertFalse(row["ok"])
 
 

@@ -86,10 +86,12 @@ def record(run: str, fmt: str, note: Path, start: str | None, results: list[dict
     sec = section_of(note, start)
     cl = claims(fmt, sec)
     by_n = {int(r["n"]): r for r in results}
-    missing = [i for i in range(1, len(cl) + 1) if i not in by_n]
-    if missing:
-        raise SystemExit(f"每条论断都要有复核结果：缺第 {missing} 条（共 {len(cl)} 条）")
-    if not agent.strip():
+    if not cl or len(results) != len(cl) or set(by_n) != set(range(1, len(cl) + 1)):
+        raise SystemExit("复核必须与非空论断逐条对应，编号不能重复或缺失")
+    if any(type(r.get("ok")) is not bool or not isinstance(r.get("why"), str) or not r["why"].strip()
+           for r in results):
+        raise SystemExit("逐条写布尔值 ok 和具体核验依据 why")
+    if agent.strip().lower() in {"", "myself", "self", "analyst", "本人", "自己"}:
         raise SystemExit("--agent：写复核 agent 的标识（独立启动的复核者）")
     ids = cited_sources(decision_text(fmt, sec))
     src_state = fetched if fetched is not None else recheck(ids)
@@ -98,13 +100,13 @@ def record(run: str, fmt: str, note: Path, start: str | None, results: list[dict
                       for i, c in enumerate(cl, 1)],
            "sources": src_state,
            "ok": all(bool(by_n[i].get("ok")) for i in range(1, len(cl) + 1))
-                 and all(v == "verified" for v in src_state.values())}
+                 and set(ids) == set(src_state) and all(v == "verified" for v in src_state.values())}
     with rec.locked():
         rec.require_run(run)
         VERIFY_DIR.mkdir(parents=True, exist_ok=True)
         path = VERIFY_DIR / f"{run}_{note.stem}_{row['section_sha']}.json"
         rec.write_atomic(path, json.dumps(row, ensure_ascii=False, indent=1))
-        rec.log_event(run, "verify", note=str(note), section_sha=row["section_sha"], path=str(path), ok=row["ok"])
+        rec.log_event(run, "verify", evidence_sha=sha(path.read_text(encoding="utf-8")), note=str(note), section_sha=row["section_sha"], path=str(path), ok=row["ok"])
     return row
 
 
@@ -120,6 +122,9 @@ def status(run: str, note: Path, sec: str) -> tuple[bool, str]:
         return False, "复核之后笔记又改过（哈希不同）：重新复核"
     if not same[-1].get("ok"):
         return False, f"复核未通过：见 {same[-1].get('path')}"
+    path = Path(same[-1].get("path", ""))
+    if not path.is_file() or sha(path.read_text(encoding="utf-8")) != same[-1].get("evidence_sha"):
+        return False, "复核依据缺失或改过，请重新复核"
     return True, ""
 
 

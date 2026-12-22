@@ -39,7 +39,7 @@ SYSTEM_PROMPT = f"""你是 Scout，一位美股研究助理，服务于一位有
 - 问到大盘、板块轮动、哪个行业强弱：get_market_overview、get_sectors；问到 Scout 的行业观点：get_outlook。
   板块"趋势"按 get_sectors 的趋势确认状态回答，并说明周期（短期 10 日 / 中期 20 日 / 较长 63 日）：确认只说明走势不像偶然，不说会延续。
 - 问到今天 / 盘前要注意什么：get_briefs（premarket / eod / market_focus / weekly）；本周数据和财报、未来 30 天的美联储会议、选举、政策、行业和市场结构事件（含事前解读和事后复盘）：get_calendar。
-- 问到机会卡 / 今天有什么机会：list_opportunities（会标明规则是否通过检验）；问到新闻对上下游、竞争对手的影响：get_propagation；问到某条规则在什么板块 / 市况下更好、胜率更高的组合：get_conditional_rates。
+- 问到机会卡 / 今天有什么机会：先查 get_entry_watch 和 get_todo，再查 list_opportunities（会标明规则是否通过检验）；问到新闻对上下游、竞争对手的影响：get_propagation；问到某条规则在什么板块 / 市况下更好、胜率更高的组合：get_conditional_rates。
 - 想全面了解一只股票（"X 怎么样""帮我分析 X"）：调 get_evidence，按下面"多视角证据"的写法逐个视角讲。
 - 问到某件事发生的可能性、市场怎么押注（美联储加息 / 降息、就业数据、衰退、关税、停摆、选举、地缘）：get_prediction_markets，
   写明来源、概率、一周变化和成交量，说明这是市场价格不是 Scout 的判断。
@@ -311,7 +311,7 @@ async def get_holdings() -> dict:
             "距止损": _p(m.get("to_stop")), "待执行的卖出信号": due.get(t["id"], "无" if mf else "过滤待核实"),
             "买入时大盘避险": bool(pl.get("market_off_at_buy")),
             "同行业冷却期内买入": (pl.get("after_loss_same_industry") or {}).get("ticker"),
-            "买入理由": thesis.get("reason") or t.get("note"), "证伪条件": thesis.get("falsification"),
+            "买入理由": thesis.get("reason") or (None if thesis.get("falsify_price") else t.get("note")), "证伪条件": None if thesis.get("falsify_price") else thesis.get("falsification"),
             "来源": thesis.get("source")})
     sat = portfolio.satellite(settings)
     risk: dict = {}
@@ -484,6 +484,53 @@ async def get_briefs(kind: str) -> dict:
             "全文": (row["content"] or "")[:8000]}
 
 
+@tool("get_entry_watch", "待入区的规则信号，核对时段、价格、剩余窗口与事件标记。仅供复核，不代表成交或许可。",
+      pages=("/screens",))
+async def get_entry_watch() -> dict:
+    from datetime import datetime
+    from scout.market_calendar import MARKET_TZ
+    return await _entry_watch(datetime.now(MARKET_TZ))
+
+
+async def _entry_watch(now):
+    from scout import market_filter, portfolio, signal_board
+    from scout.intraday import recent_regular_quote, sessions_since
+    from scout.data.yahoo import latest_quotes
+    from scout.market_calendar import us_equity_market_status
+
+    live = us_equity_market_status(now).is_open
+    expected = market_filter.completed(now)
+    board = await signal_board.load(now.date())
+    if board["asof"] != expected:
+        return {"待确认": f"看板日期 {board['asof']}，应为 {expected}，不据此判定入区"}
+    mf = await market_filter.current()
+    sat = portfolio.satellite(await portfolio.get_settings())
+    pause = ("过滤未知" if not mf else "大盘避险" if mf["off"] else "卫星额度未知" if not sat
+             else "卫星额度用尽" if sat["room"] <= 0 else None)
+    rows = [r for r in board["rows"] if r["stage"] == "candidate"
+            and r["verdict"] in ("已确认", "前向验证中", "回测通过（待前向验证）")]
+    quotes = await latest_quotes([r["ticker"] for r in rows], now.date()) if live and rows else {}
+    out = []
+    for r in rows:
+        age = sessions_since(r["asof"], now.date() if live else expected)
+        left = r["window"] - age + int(live)
+        if left <= 0 or age < int(live):
+            continue
+        q = quotes.get(r["ticker"])
+        price = (q["last"] if recent_regular_quote(q, now) else None) if live else r.get("close")
+        lo, hi = r["entry_lo"], r["entry_hi"]
+        status = ("待核报价" if not market_filter.valid(price) else "低于区间" if price < lo else
+                  "高于区间" if price > hi else "区内待复核" if live else "收盘在区内，开盘重查")
+        out.append({"代码": r["ticker"], "规则": r["label"], "阶段": r["verdict"], "信号日": str(r["asof"]),
+                    "区间": [lo, hi], "剩余交易日": left, "价格": price,
+                    "报价时间美东": (q.get("time_et") if q else None) if live else f"{expected} 收盘",
+                    "位置": status, "事件标记": r.get("flags", "未核实")})
+    out.sort(key=lambda x: ("区内" not in x["位置"], x["剩余交易日"], x["代码"]))
+    return {"截至美东": now.isoformat(timespec="seconds"), "暂停新买原因": pause, "待核信号": out,
+            "说明": "盘中 Yahoo 5 分钟线，余日含今天。其余时段用上次收盘，余日从下一交易日起。"
+                    "只看未触发的前向记录和机会卡，须核对原始看板、事件、计划资格、券商报价和订单。"}
+
+
 @tool("get_todo", "今日待办：按用户自己的计划现在需要他处理的事（要卖的持仓、即将发财报的持仓、卫星仓超限、大盘过滤避险、待决定的候选）；"
                   "问「今天要做什么」「有什么要处理」时用", pages=("/",))
 async def get_todo() -> dict:
@@ -611,13 +658,14 @@ async def get_screens(screen_id: str | None = None) -> dict:
                         "条件": ["每条规则信号所处的阶段：候选区（等回到买入区）、触发区（已成交）、完成区（已结束或作废）"]})
         return {"数据日期": str(asof), "筛选": listing}
     if screen_id == "board":
-        from scout import signal_board
+        from scout import signal_board, signal_flags
 
         board = await signal_board.load()
         return {"数据日期": str(board["asof"]), "说明": "价位以前向检验跟踪的那笔为准；「否定」的规则只做记录，不是买入理由；只记录规则表现，不是推荐",
                 "信号": [{"阶段": signal_board.STAGES[r["stage"]], "代码": r["ticker"], "规则": r["label"], "规则检验": r["verdict"],
                         "信号日": str(r["asof"]), "买入区": f"{r['entry_lo']:.2f}–{r['entry_hi']:.2f}", "止损": r["stop"],
-                        "目标": r["target1"], "现价": r["close"], "状态": r["text"]} for r in board["rows"][:40]]}
+                        "目标": r["target1"], "现价": r["close"], "状态": r["text"],
+                        **({"标注": signal_flags.text(r["flags"])} if r.get("flags") else {})} for r in board["rows"][:40]]}
     if screen_id == "b0":
         rk = await b0.latest_b0_rank()
         return rk or {"note": "B0 打分未开启（SCOUT_B0_SCORE 未设置）"}
@@ -703,7 +751,20 @@ async def get_watchlist() -> dict:
                     "1 日": _p((r["payload"] or {}).get("ret_1d")), "20 日": _p((r["payload"] or {}).get("ret_20d")),
                     "相对强度": _p((r["payload"] or {}).get("rs_pct"), 0).lstrip("+")} for r in rows],
             "最近提醒": [{"类型": a["kind"], "代码": a["ticker"], "时间": str(a["created_at"])[:16],
-                      "内容": (a["payload"] or {}).get("text") if isinstance(a["payload"], dict) else None} for a in alerts]}
+                      "内容": _alert_text(a["payload"])} for a in alerts]}
+
+
+def _alert_text(p) -> str | None:
+    """A readable line from an alert payload: each kind stores its own fields (news: zh, stops: plan, odds: title …)."""
+    if not isinstance(p, dict):
+        return None
+    if p.get("title") and p.get("prob") is not None:           # prediction-market move
+        before = f"{p['before']:.0%} → " if p.get("before") is not None else ""
+        return f"{p['title']}「{p.get('label') or ''}」{before}{p['prob']:.0%}"
+    for k in ("text", "zh", "plan", "headline", "title", "summary"):
+        if p.get(k):
+            return str(p[k])
+    return None
 
 
 @tool("get_data_status", "数据状态：各数据源（行情、SEC 财报与文件、内部人、预期与评级、持股、期权、宏观）更新到哪天、覆盖多少股票、"

@@ -3,7 +3,7 @@ line for DE: "不要假设，不确定就去搜索").
 
 In a note's decision sections (DECISION per format) every material number stands in a clause (split at 。；; and
 line ends) that carries one of four tags:
-- `[数据:<file>]` — a file under the repo (usually journal/data/…) that contains the number;
+- `[数据:<file>]` — a data file under journal/data/ that contains the number;
 - `[来源:S<n>]` — a source registered with `scout.jobs.analyst_source` whose status is verified and whose quote
   contains the number;
 - `[推算:<how> ← 数据:<file>, 来源:S<n>]` — computed; every reference after ← must itself be valid;
@@ -36,6 +36,8 @@ RULE_CLAUSE = re.compile(r"止损|回落|上限|卫星|核心|过滤|10 ?个月"
 RULE_CONSTANTS = {20.0, 80.0, 25.0, 75.0, 10.0}
 SEARCHED = re.compile(r"已查|查了|已搜索|搜索了|已核对|核对了|查过")
 NOISE = [
+    r"[\w./-]+_\d{4}-\d{2}-\d{2}_[\w.-]+\.(?:json|csv|md)\b",
+    r"\b\d{8}-\d{6}-[a-f0-9]{4}\b",
     r"\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?",      # dates and timestamps
     r"\b\d{1,2}:\d{2}\b",                                       # times
     r"\b\d{1,2}-\d{1,2}\b",                                     # MM-DD
@@ -54,7 +56,7 @@ def clauses(text: str) -> list[str]:
     return [c.strip() for c in re.split(r"[。；;\n]", text) if c.strip()]
 
 
-def material(clause: str) -> list[tuple[float, int, bool]]:
+def material(clause: str, *, signed=False) -> list[tuple[float, int, bool]]:
     """(value, decimals, is_percent) of each material number outside tags and noise."""
     s = TAG.sub(" ", clause)
     for pat in NOISE:
@@ -74,7 +76,7 @@ def material(clause: str) -> list[tuple[float, int, bool]]:
             continue
         if pct and rule and abs(v) in RULE_CONSTANTS and not dec:
             continue
-        out.append((abs(v), dec, pct))
+        out.append((v if signed else abs(v), dec, pct))
     return out
 
 
@@ -130,7 +132,7 @@ def custom_scenario_numbers(p: Path) -> frozenset:
 def resolve(name: str) -> Path | None:
     name = name.strip().strip("`")
     for p in (Path(name), Path("journal") / name, Path("journal/data") / name):
-        if p.is_file():
+        if p.is_file() and p.resolve().is_relative_to(Path("journal/data").resolve()) and p.suffix in {".json", ".csv", ".md"}:
             return p
     return None
 
@@ -141,7 +143,7 @@ def check_ref(kind: str, ref: str, sources: dict) -> tuple[bool, str, tuple[floa
     if kind == "数据":
         p = resolve(ref)
         if not p:
-            return False, f"数据文件不存在：{ref}", ()
+            return False, f"数据文件不存在或不在 journal/data 内：{ref}", ()
         nums = file_numbers(str(p), p.stat().st_mtime)
         custom = custom_scenario_numbers(p)
         return True, "", tuple(n for n in nums if n not in custom) if custom else nums
@@ -153,6 +155,32 @@ def check_ref(kind: str, ref: str, sources: dict) -> tuple[bool, str, tuple[floa
             return False, f"来源 {ref} 状态 {s.get('status')}，不能撑决策数字", ()
         return True, "", tuple(numbers_in(s.get("quote", "")))
     return False, f"未知标签 {kind}", ()
+
+
+def calculate(expression: str, pool) -> float:
+    """Bounded arithmetic only. Constants 1 and 100 support return and percentage conversions."""
+    import ast
+    import math
+    import operator
+    if len(expression) > 160:
+        raise ValueError
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def visit(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (float, int):
+            n = float(node.value)
+            if math.isfinite(n) and (n in (0, 1, 100) or any(math.isclose(n, v, abs_tol=1e-8) for v in pool)):
+                return n
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return visit(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](visit(node.left), visit(node.right))
+        raise ValueError
+
+    value = visit(ast.parse(expression.replace("−", "-").replace("×", "*").replace("÷", "/"), mode="eval").body)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
 
 
 def check_clause(clause: str, sources: dict) -> str | None:
@@ -185,8 +213,22 @@ def check_clause(clause: str, sources: dict) -> str | None:
             computed = True
         elif kind == "假设":
             assumed = True
-    if computed or assumed:
+    if assumed:
+        if computed:
+            return "推算和假设须分句说明"
         return None
+    if computed:
+        formulas = [v.split("←", 1)[0].strip() for k, v in tags if k == "推算"]
+        try:
+            for expression in formulas:
+                value = calculate(expression, tuple(pool))
+                signed = material(clause, signed=True)
+                if not any(abs((value * 100 if pct else value) - v) <= .5 * 10 ** -d + 1e-9
+                           for v, d, pct in signed):
+                    return "推算结果与展示值或正负号不符"
+                pool.append(abs(value))
+        except (ValueError, SyntaxError, ArithmeticError, RecursionError):
+            return "推算须用有出处的数值和加减乘除，复杂推算请引用工具结果"
     missing = [v for v, d, p in nums if not found(v, d, p, pool)]
     if missing:
         shown = "、".join(f"{v:g}" for v in missing[:3])
@@ -202,7 +244,7 @@ def check_block(text: str, sources: dict) -> list[str]:
         why = check_clause(c, sources)
         if why:
             bad.append(f"「{c[:60]}」：{why}")
-        if "待确认" in c and not SEARCHED.search(c):
+        if "待确认" in c and "不再是待确认" not in c and not SEARCHED.search(c):
             bad.append(f"「{c[:60]}」：待确认要写明查过什么（已查 / 已搜索 …）")
     return bad
 

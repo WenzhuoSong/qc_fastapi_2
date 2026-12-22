@@ -372,7 +372,7 @@ def holding_record(t: dict, q: dict | None, f: dict, es: float | None) -> dict:
            "持仓盈亏": f"{_pct(m['pnl_pct'])}（{m['pnl']:+,.0f} 美元）" if m.get("pnl") is not None else None,
            "止损": stop, "计划提示": step or "按计划持有",
            "买入理由": th.get("reason") or t.get("note") or holding_notes.NO_REASON,
-           "买入理由的证伪条件": th.get("falsification")}
+           "买入理由的证伪条件": None if th.get("falsify_price") else th.get("falsification")}
     below = bool(live and t.get("stop") and not core and price <= t["stop"] and not step.startswith("⚠️"))
     return {"ticker": tk, "row": {k: v for k, v in row.items() if v not in (None, "")}, "m": m, "price": price, "chg": chg,
             "step": step, "sd": sd, "core": core, "stop": t.get("stop"), "below": below,

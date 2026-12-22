@@ -6,7 +6,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from scout import (bars, base_rates, conditional_rates, context, db, events, ledger, opportunities, portfolio, sector_trend, sectors,
-                   structure, telegram, thesis, tracker, universe)
+                   signal_flags, structure, telegram, thesis, tracker, universe)
 from scout.config import get_scout_settings
 from scout.data.provider import get_provider
 from scout.features import SNAPSHOT_FEATURES, FeaturePanel, build_panel
@@ -375,6 +375,10 @@ async def run_eod(push: bool = True, force: bool = False) -> dict:
             ev["conditional"] = await conditional_rates.for_signal(c.primary.name, c.sector, market.get("regime"))
         except Exception as exc:
             logger.warning("conditional rate for %s failed: %s", c.ticker, exc)
+        try:                           # display only: 收购中 / 指数调整日; the scan and the forward record are unchanged
+            ev["signal_flags"] = (await signal_flags.flags([(c.ticker, asof)])).get((c.ticker, asof))
+        except Exception as exc:
+            logger.warning("signal flags for %s failed: %s", c.ticker, exc)
         await opportunities.save(c, ev, th.model_dump(), source)
         saved.append(c.id)
     summary["saved"] = saved

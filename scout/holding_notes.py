@@ -277,7 +277,7 @@ def pack(g: dict, items: list[dict]) -> dict:
                "止损": f"{h['stop']:.2f}（距现价 {pct(m['to_stop'], 1, True)}）" if m.get("to_stop") is not None else "没有止损（核心仓位，按大盘过滤管理）",
                "今日": market_split_text(f), "计划提示": h.get("step") or "按计划持有",
                "系统消息": g["managed"].get(h["ticker"], []), "买入理由": reason,
-               "买入理由的证伪条件": th.get("falsification"),
+               "买入理由的证伪条件": None if th.get("falsify_price") else th.get("falsification"),
                "历史常态": h.get("norm_line"), "财报前瞻": preview_lines(h["preview"]) if h.get("preview") else None,
                "news": [{"index": i, "标题": n.get("headline"), "摘要": (n.get("llm_summary") or n.get("summary") or "")[:400],
                          "情绪（新闻库）": n.get("sentiment"), "硬事件": bool(n.get("is_hard_event"))}
