@@ -63,6 +63,9 @@ limit: say so when the stock gaps. Clocks: Scout prints New York and Singapore t
 
 From 10 sessions before: C and A carry the distance to the line. On the last session (watch early closes; the close is
 13:00 then): C runs `analyst_due` and `analyst_spy check` after the final close and gives both outcomes for the next open.
+State Street's NAV file runs a session late, so the decision evening first gives 待核「发行方净值还没更新」: find that day's
+SPY close on a page outside Yahoo, open it, and rerun `analyst_spy check --close <price> --source <url>` (also on `restore`).
+It is refused when it differs from Yahoo's or more than one day is missing. Rerun without it once the file has the day.
 Previously on, close strictly below the line → core to cash at the next open. Previously off, close at or above → restore check.
 Equal is on. No decision from an intraday or after-hours price.
 
