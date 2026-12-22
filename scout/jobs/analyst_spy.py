@@ -310,8 +310,10 @@ def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict,
     """Whole SPY shares still to buy after a filter recovery, bounded by cash. Eligibility first (an open restore item,
     both computations agreeing, known orders), the number last; None whenever one of them is missing. Once shares are bought
     or working, the target fixed at the first check stays (a moving price must not turn into buying the drift)."""
-    from scout.jobs.analyst_due import SAME, decide, whole
+    from scout.jobs.analyst_due import SAME, decide, unread, whole
 
+    if unread(at):
+        return {"shares": None, "why": unread(at)}
     if not item:
         return {"shares": None, "why": "没有未结的过滤恢复事项：仓位漂移或一直正常都不触发买回"}
     item = {**item, "core": sum(h["remaining"] for h in snap["holdings"] if h["core"])}
@@ -371,10 +373,12 @@ def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict,
 
 def sell(snap: dict, ticker: str, items: list[dict], working: float | None = None, at: datetime | None = None) -> dict:
     """Shares still to be ordered: the same judgement as the reminder (analyst_due.decide), summed over the lots due."""
-    from scout.jobs.analyst_due import decide, uncovered
+    from scout.jobs.analyst_due import decide, uncovered, unread
 
     ticker, at = ticker.upper(), at or rec.ny_now()
     due = [d for d in snap["due"] if d["key"].startswith("sell:") and d["ticker"] == ticker]
+    if unread(at):                                    # an old snapshot can neither ask for a sale nor rule one out
+        return {"shares": None, "why": unread(at)}
     if not due:
         return {"shares": None, "why": "规则现在不要求卖出"}
     if any(h["core"] for h in snap["holdings"] if h["ticker"] == ticker) and not (snap["filter"] or {}).get("off"):
@@ -461,37 +465,61 @@ def render(r: dict) -> list[str]:
     return out
 
 
+def conflict(close: float, closes: dict[date, float], last: date) -> str | None:
+    if math.isfinite(close) and last in closes and abs(close / closes[last] - 1) <= 0.0002:
+        return None
+    return f"查证的收盘 {close} 与 Yahoo {last} 的 {closes.get(last)} 不同：先查清是哪一天、哪个口径"
+
+
 def with_close(navs: dict[date, float], closes: dict[date, float], last: date, close: float | None) -> dict[date, float]:
     """State Street posts a day's NAV a session later (seen 2026-12-21), so on the decision evening its series lacks the
     deciding day. A close of the latest session read on another publisher's page stands in for that one day; it must be
     the same price as Yahoo's, or it is a conflict to settle, not a second source."""
     if close is None or last in navs:
         return navs
-    if not math.isfinite(close) or last not in closes or abs(close / closes[last] - 1) > 0.0002:
-        raise SystemExit(f"查证的收盘 {close} 与 Yahoo {last} 的 {closes.get(last)} 不同：先查清是哪一天、哪个口径")
+    if conflict(close, closes, last):
+        raise SystemExit(conflict(close, closes, last))
     if last != next_us_equity_trading_day(max(navs)):
         raise SystemExit(f"净值停在 {max(navs)}，缺的不只是 {last} 一天：不能用一个收盘价补")
     return {**navs, last: close}
 
 
+def other_ticker(gap: str) -> bool:
+    """Whether another symbol may stand between SPY's name and the numbers taken for its own; when in doubt, yes."""
+    return bool(re.search(r"(?!SPY\b|USD\b|ETF\b|CSV\b|EST\b|EDT\b)\b[A-Z]{2,5}\b", gap))
+
+
 def page_close(page: str | None, day: date) -> float | None:
     """The regular close of `day` in SPY's own quote header: "NYSEARCA: SPY … price change (%) At close: Dec 21, 2026"."""
-    m = re.search(rf"NYSEARCA: SPY\b.{{0,120}}?([\d,]+\.\d{{2}})\s*[-+−]?[\d.,]+\s*\([-+−]?[\d.]+%\)\s*At close:\s*{day:%b} {day.day}, {day.year}\b",
+    m = re.search(rf"NYSEARCA: SPY\b(.{{0,120}}?)([\d,]+\.\d{{2}})\s*[-+−]?[\d.,]+\s*\([-+−]?[\d.]+%\)\s*At close:\s*{day:%b} {day.day}, {day.year}\b",
                   re.sub(r"\s+", " ", page or ""))
-    return float(m[1].replace(",", "")) if m else None
+    return float(m[2].replace(",", "")) if m and not other_ticker(m[1]) else None
+
+
+def table_row(page: str | None, day: date) -> tuple[float, str] | None:
+    """`day`'s Close and its row in SPY's own history table (Open, High, Low, Close, Adj. Close). The field is known from the
+    header; the table is SPY's when its title leads straight to that header, and it ends at the first text that is not a row,
+    so another symbol's table further down is never read (sixth audit 2026-12-22)."""
+    text, found = re.sub(r"\s+", " ", page or ""), {}
+    price = r" ?(\d{1,3}(?:,\d{3})*\.\d{2})"
+    row = re.compile(rf" ?([A-Z][a-z]{{2}} \d{{1,2}}, \d{{4}}){price * 5}(?: ?[-+−]?\d+\.\d{{2}}%)?(?: ?\d{{1,3}}(?:,\d{{3}})+)?")
+    for t in re.finditer(r"(?<![A-Z])SPY (?:Stock )?(?:Price History|Historical)", text):
+        h = re.compile(r"(.{0,300}?)Date ?Open ?High ?Low ?Close ?Adj\. ?Close(?: ?Change)?(?: ?Volume)?").match(text, t.end())
+        if not h or other_ticker(h[1]):
+            continue
+        at = h.end()
+        while r := row.match(text, at):
+            at = r.end()
+            if r[1] == f"{day:%b} {day.day}, {day.year}":
+                _, high, low, close, _ = (float(x.replace(",", "")) for x in r.groups()[1:])
+                found[close if low <= close <= high else None] = text[r.start():r.end(6)].strip()
+    close = next(iter(found), None)
+    return (close, found[close]) if len(found) == 1 and close else None
 
 
 def table_close(page: str | None, day: date) -> float | None:
-    """The Close column of `day` in SPY's own history table (Open, High, Low, Close, Adj. Close): the field is known from its
-    header, not guessed from the words around a number."""
-    text = re.sub(r"\s+", " ", page or "")
-    m = re.search(r"SPY (?:Stock )?(?:Price History|Historical).*?Date ?Open ?High ?Low ?Close ?Adj\. ?Close", text)
-    price = r" ?(\d{1,3}(?:,\d{3})*\.\d{2})"
-    row = m and re.search(rf"{day:%b} {day.day}, {day.year}{price * 5}", text[m.end():])
-    if not row:
-        return None
-    _, high, low, close, _ = (float(x.replace(",", "")) for x in row.groups())
-    return close if low <= close <= high else None
+    got = table_row(page, day)
+    return got[0] if got else None
 
 
 NOT_A_RECORD = (r"(?i)\b(expect\w*|forecast\w*|estimat\w*|project\w*|predict\w*|adjust\w*|target\w*|preliminary|indicative|hypothetical|if|not|never|"
@@ -510,7 +538,8 @@ def quoted_close(page: str | None, quote: str, close: float, day: date) -> bool:
         return True
     text, q = re.sub(r"\s+", " ", page), re.sub(r"\s+", " ", quote).strip()
     days = "|".join(re.escape(x) for x in (f"{day:%b} {day.day}, {day.year}", f"{day:%B} {day.day}, {day.year}", str(day)))
-    if re.match(rf"(?:{days})", q) and table_close(page, day) == close:
+    row = table_row(page, day)
+    if row and row[0] == close and q.replace(" ", "").startswith(row[1].replace(" ", "")):    # the words of that very row
         return True
     price = rf"(?:at |was |of |: ?)?\$?{re.escape(f'{close:,.2f}')}(?: USD)?"
     said = r"SPY(?:'s)? (?:regular[- ]session )?(?:closed|close|closing price)"
@@ -518,7 +547,7 @@ def quoted_close(page: str | None, quote: str, close: float, day: date) -> bool:
         return False
     i = text.find(q)
     around = text[max(0, i - 80):i] + " | " + text[i + len(q):i + len(q) + 80]
-    return i >= 0 and not re.search(NOT_A_RECORD, around)
+    return i >= 0 and bool(re.search(r"(?:^|[.!?。！？;；|])$", text[:i].rstrip())) and not re.search(NOT_A_RECORD, around)
 
 
 def second_close(day: date, close: float | None, source: str | None, quote: str | None) -> dict | None:
@@ -561,14 +590,15 @@ def check(snap: dict, at: datetime | None = None, close: float | None = None, so
     nav = nav_error = second = clash = None
     try:
         navs = {d: v for d, v in parse_nav(sheet(download("navhist-us-en-spy.xlsx"))).items() if d >= min(closes)}
-        if last not in navs and last in closes:       # with the NAV there, an extra price is neither needed nor recorded
+        if last in closes and (last not in navs or close is not None):    # with the NAV there, no page is asked for one
             second = second_close(last, close, source, quote)
-            try:
-                navs = with_close(navs, closes, last, second and second["price"])
-            except SystemExit as exc:                 # read by the tool: a conflict to report, not a reason to stop
-                if close is not None:
-                    raise
-                second, clash = None, str(exc)
+            clash = second and conflict(second["price"], closes, last)
+            try:                                      # a verified conflict is an outcome that reaches the ledger, whoever read the price
+                navs = navs if clash else with_close(navs, closes, last, second and second["price"])
+            except SystemExit as exc:
+                clash = str(exc)
+            if clash or last not in navs or not second or abs(navs[last] - second["price"]) > 1e-9:
+                second = None
         both = [d for d in navs if d in closes]
         nav = evaluate(total_return(navs, {d: v for d, v in divs.items() if d in navs}), max(both)) if both else None
     except Exception as exc:
@@ -651,12 +681,15 @@ def main(argv: list[str] | None = None) -> int:
     out = rec.JOURNAL / "data" / f"spy_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"
     rec.write_atomic(out, json.dumps(r, ensure_ascii=False, default=str, indent=1))
     print("\n".join(render(r)))
+    lost = analyst_due.unread()
+    if lost:
+        print(f"⚠️ 上面对照的是旧快照（{snap['made'][:16].replace('T', ' ')} 纽约）。{lost}")
     print(f"数据：{out}（对照 {path}）")
     items = analyst_due.open_items()
     if items:
         print("待办（按这次复算更新，以这里为准）：")
         analyst_due.show(items)
-    if a.cmd == "restore" and (q["shares"] is None or q["over_target"]):
+    if lost or a.cmd == "restore" and (q["shares"] is None or q["over_target"]):
         return 2
     return 0 if r["compare"]["verdict"] == "一致" and all(x.get("verdict") == "一致" for x in r["satellites"]) else 2
 

@@ -4,7 +4,8 @@
 
 Starts from the latest `analyst_due` snapshot. Looks through SPY with State Street's own daily holdings file, so a
 stock held directly and inside SPY is counted once with both parts shown. B0 is included only from a file the user
-supplies ({"asof": "YYYY-MM-DD, the New York session it is valued at", "holdings": [{"ticker": "X", "value_usd": 123.0}]}); without it the output says B0 is
+supplies ({"asof": "YYYY-MM-DD", the New York session whose closes it is valued at; or the time it was made, with its zone, plus
+"session": "YYYY-MM-DD"; "basis" if not "close", "holdings": [{"ticker": "X", "value_usd": 123.0}]}); without it the output says B0 is
 missing and gives no combined total. The shocks are illustrations fixed here, not rules, limits or forecasts, and no
 stop is assumed to fill at its price.
 """
@@ -54,26 +55,29 @@ def load_b0(path: Path | None) -> dict | None:
         if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
             raise SystemExit(f"B0 持仓 {h.get('ticker')} 的 value_usd 无效")
         out[h["ticker"].upper()] = out.get(h["ticker"].upper(), 0.0) + float(v)
-    return {"asof": d["asof"], "values": out}
+    return {"asof": d["asof"], "session": d.get("session"), "basis": d.get("basis"), "values": out}
 
 
-def valuation_day(asof: str) -> str:
-    """The New York session whose closes a file's `asof` stands for. A time with its zone (Singapore's morning is still the
-    evening before in New York) is placed on the last completed session; a bare date is that session, a weekend or holiday
-    the one before."""
+def valuation_day(asof: str, session: str | None = None, basis: str | None = None) -> tuple[str | None, str | None]:
+    """(New York session whose closes the file is valued at, None) or (None, why it cannot be told). When a file was made and
+    what it is valued at are two things: a time of day alone says only the first (sixth audit 2026-12-22)."""
     from scout.jobs.analyst_spy import completed
     from scout.market_calendar import is_us_equity_trading_day, previous_us_equity_trading_day
 
     try:
-        if len(asof) > 10:
-            at = datetime.fromisoformat(asof)
-            if at.tzinfo is None:
-                raise SystemExit(f"B0 的 asof {asof} 有时间但没有时区：写成 2026-12-22T08:00:00+08:00，或只写估值的纽约交易日")
-            return str(completed(at.astimezone(rec.NY)))
-        d = date.fromisoformat(asof)
-    except ValueError:
-        raise SystemExit(f"B0 的 asof {asof} 不是日期")
-    return str(d if is_us_equity_trading_day(d) else previous_us_equity_trading_day(d))
+        made = datetime.fromisoformat(asof) if len(asof) > 10 else None
+        day = date.fromisoformat(session or asof[:10])
+    except (TypeError, ValueError):
+        raise SystemExit(f"B0 的 asof {asof} 或 session {session} 不是日期")
+    if made and made.tzinfo is None:
+        raise SystemExit(f"B0 的 asof {asof} 有时间但没有时区：写成 2026-12-22T08:00:00+08:00，或只写估值的纽约交易日")
+    if basis not in (None, "close"):
+        return None, f"按 {basis} 估值，不是收盘"
+    if made and not session:
+        return None, f"只写了生成时间 {asof}，没有写按哪个纽约交易日的收盘估值（加 \"session\": \"YYYY-MM-DD\"）"
+    if session and (not is_us_equity_trading_day(day) or day > (completed(made.astimezone(rec.NY)) if made else date.fromisoformat(asof))):
+        return None, f"估值日 {session} 不是交易日，或文件（{asof}）生成时还没有收盘"
+    return str(day if is_us_equity_trading_day(day) else previous_us_equity_trading_day(day)), None
 
 
 def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> dict:
@@ -90,9 +94,9 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
     through = sum(d["value"] for t, d in direct.items() if t in SPY_LIKE)
     stale = None
     if b0:
-        day = valuation_day(b0["asof"])
+        day, unclear = valuation_day(b0["asof"], b0.get("session"), b0.get("basis"))
         if day != snap["session"]:
-            stale, b0 = f"B0 按 {day} 收盘估值（文件写 {b0['asof']}），Scout 是 {snap['session']} 收盘：不同一天，没有计入", None
+            stale, b0 = f"B0 {unclear}：没有计入" if unclear else f"B0 按 {day} 收盘估值（文件写 {b0['asof']}），Scout 是 {snap['session']} 收盘：不同一天，没有计入", None
     held = b0["values"] if b0 else {}
     through += sum(v for t, v in held.items() if t in SPY_LIKE)
     names = []

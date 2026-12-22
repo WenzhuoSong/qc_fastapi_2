@@ -1,7 +1,8 @@
 """What the user's rules require now, checked first and kept until it is settled (plan_claude_analyst_v1, P0.1).
 
     railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/analyst_due.py
-    .venv/bin/python -m scout.jobs.analyst_due last                       # Scout unreachable: the last known open items
+    .venv/bin/python -m scout.jobs.analyst_due last                       # Scout unreachable: the last known open items, no counts
+    .venv/bin/python -m scout.jobs.analyst_due last --view                # only look at the local record
     .venv/bin/python -m scout.jobs.analyst_due note --key sell:15:2026-12-31 --filled 0 --working 2 \\
         --evidence "用户 22:10 说已挂开盘单"
 
@@ -62,6 +63,38 @@ def append(row: dict) -> None:
         f.write(json.dumps({"ts": rec.ny_now().isoformat(timespec="seconds"), **row}, ensure_ascii=False) + "\n")
 
 
+def read_path() -> Path:
+    return rec.JOURNAL / "due_read.json"
+
+
+def mark_read(failed: str | None = None) -> None:
+    """How the last attempt to read Scout ended. Kept in a file because the calculators run as new processes: a snapshot
+    from before a failure is still on disk and looks like today's (sixth audit 2026-12-22)."""
+    now, last = rec.ny_now().isoformat(timespec="seconds"), None
+    try:
+        last = json.loads(read_path().read_text(encoding="utf-8")).get("last_ok")
+    except (OSError, ValueError, AttributeError):
+        pass
+    read_path().parent.mkdir(parents=True, exist_ok=True)
+    rec.write_atomic(read_path(), json.dumps({"ok": not failed, "why": failed, "ts": now, "last_ok": last if failed else now}, ensure_ascii=False))
+
+
+def unread(at: datetime | None = None) -> str | None:
+    """Why Scout's record cannot carry a share count now: the last read failed, or there was none today. Only a successful
+    read (`merge`) lifts it; fresh prices do not."""
+    if not read_path().exists():
+        return "没有读取 Scout 的记录：先跑 analyst_due" if log_path().exists() else None
+    try:
+        r = json.loads(read_path().read_text(encoding="utf-8"))
+        ok, last = r["ok"], datetime.fromisoformat(r["last_ok"]).astimezone(rec.NY) if r["last_ok"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return "读取 Scout 的状态文件损坏：重跑 analyst_due"
+    when = f"最后读到是 {last:%m-%d %H:%M} 纽约" if last else "从未读到过"
+    if not ok:
+        return f"最近一次没读到 Scout（{when}），余仓和信号可能已变：先重跑 analyst_due"
+    return None if last and last.date() == (at or rec.ny_now()).date() else f"今天还没读过 Scout（{when}）：先跑 analyst_due"
+
+
 def ledger() -> dict[str, dict]:
     """Per key the state after every event: the item, first / last seen, the latest order note, closed or not."""
     out: dict[str, dict] = {}
@@ -86,7 +119,7 @@ def ledger() -> dict[str, dict]:
         elif e["op"] == "check":
             it["check"] = {"ok": not e.get("why"), "why": e.get("why"), "ts": e["ts"]}
         elif e["op"] == "note":
-            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "scout_behind")}
+            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "behind")}
         elif e["op"] == "closed":
             it.update(closed=e["why"], settled=bool(e.get("settled")))
             for y in out.values():                    # an earlier signal's fills on the same lot are not this one's
@@ -95,6 +128,12 @@ def ledger() -> dict[str, dict]:
                     before = max(0.0, it["origin"] - y["origin"]) if y["trigger"] > it["trigger"] else 0.0
                     n = max(0.0, (it["order"] or {}).get("filled", 0.0) - before)
                     y.update(others=y["others"] + n, origin=max(0.0, y["origin"] - n))
+        o, core = it.get("order"), e.get("core")
+        if core is None and e["op"] == "seen" and k.startswith("restore:"):
+            core = 0.0                                # Scout lists a restore when it holds no core
+        if o and o.get("behind") is not None and core is not None:
+            # a confirmed lag may only shrink; made up, widened or reversed it is spent, and a later difference is a new question
+            o["behind"] = core if o["behind"] - SAME <= core < o["filled"] - SAME else None
         if e.get("core") is not None:
             it["cores"] = [*it["cores"], e["core"]]
     return out
@@ -148,9 +187,10 @@ def whole(target: dict) -> int:
 
 def mismatch(it: dict) -> str | None:
     """Broker fills and Scout's core differ and nobody has said why. Fills Scout has not recorded yet are fine once
-    confirmed as just that (`note --scout-behind`); a difference of unknown origin carries no share count."""
+    confirmed as just that (`note --scout-behind`): that difference, while Scout catches up (`behind` is the core it had
+    reached), and no other. A difference of unknown origin carries no share count."""
     o, core = it.get("order"), it.get("core") or 0
-    if not o or abs(core - o["filled"]) <= SAME or o["filled"] > core and o.get("scout_behind"):
+    if not o or abs(core - o["filled"]) <= SAME or o["filled"] > core and o.get("behind") is not None and core >= o["behind"] - SAME:
         return None
     return (f"台账累计成交 {o['filled']:g} 股，Scout 记录 {core:g} 股，相差 {abs(core - o['filled']):g} 股：两边先对齐"
             + ("；确认只是 Scout 还没补录，记录时加 --scout-behind" if o["filled"] > core else ""))
@@ -195,10 +235,10 @@ def loose(it: dict) -> str | None:
     if any(abs(x - o["filled"]) <= SAME for x in seen):
         # an order placed after the last note is on no record: only a full fill, or a look at the broker today, ends it
         full = it["origin"] if sell else whole(it["target"]) if it.get("target") else None
-        noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY).date()
-        if full and full - o["filled"] < SAME or noted == rec.ny_now().date():
+        old = stale(o, rec.ny_now())
+        if full and full - o["filled"] < SAME or not old:
             return None
-        return f"券商记录停在 {noted:%m-%d}：再看一次有没有后来挂的单或成交，用 analyst_due note 记下"
+        return f"{old}：再看一次有没有后来挂的单或成交，用 analyst_due note 记下"
     return f"台账累计成交 {o['filled']:g} 股，Scout 记录 {seen[-1]:g} 股：两边先对齐"
 
 
@@ -271,6 +311,7 @@ def merge(snap: dict) -> list[dict]:
                 append(row)
             if not any(r["op"] == "closed" for r in rows):
                 break
+        mark_read()
     return open_items()
 
 
@@ -293,11 +334,12 @@ def uncovered(item: dict) -> dict:
 
 
 def stale(o: dict, at: datetime) -> str | None:
-    """A note carries a statement about orders only on its own day, and with orders working not across the open."""
+    """A note carries a statement about orders only on its own day and not across the open: working orders may have filled
+    by then, and after "nothing working" one may have been placed."""
     noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY)
     opening = datetime.combine(at.date(), time(9, 30), rec.NY)
-    if noted.date() != at.date() or (o["working"] and noted < opening <= at):
-        return f"券商记录停在 {noted:%m-%d %H:%M} 纽约，之后可能已成交"
+    if noted.date() != at.date() or noted < opening <= at:
+        return f"券商记录停在 {noted:%m-%d %H:%M} 纽约，之后可能{'已成交' if o['working'] else '挂过单或成交'}"
     return None
 
 
@@ -327,7 +369,8 @@ def after_fills(items: list[dict]) -> float | None:
     """The core position if every working order on record fills; None while any part of it is unknown."""
     core = [x for x in items if is_core_item(x)]
     sells, buys = [x for x in core if x["key"].startswith("sell:")], [x for x in core if x["key"].startswith("restore:")]
-    if any(not x.get("order") or x.get("doubt") for x in core):
+    if unread() or any(not x.get("order") or x.get("doubt") or stale(x["order"], rec.ny_now()) for x in core) \
+            or any(mismatch(x) for x in buys if not x.get("ended")):
         return None
     n, lots = 0.0, {}
     for x in sells:
@@ -362,7 +405,7 @@ def decide(it: dict, items: list[dict], at: datetime | None = None) -> dict:
         return out("record", it["block"])
     if not sell and not it["key"].startswith("restore:"):
         return out("ok")
-    why = it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else mismatch(it))
+    why = unread(at) or it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else mismatch(it))
     if why:
         return out("hold", why)
     chk, at = it.get("check"), at or rec.ny_now()
@@ -377,7 +420,9 @@ def decide(it: dict, items: list[dict], at: datetime | None = None) -> dict:
         return out("orders", "成交状态未知：先核对券商，再决定是否下单" + ("" if checked else f"；{todo}"))
     old = stale(o, at)
     if old and (not sell or u["working"] or u["left"]):
-        return out("orders", f"订单状态待重新确认：{old}，更新记录前不给数量")
+        over = o["filled"] + o["working"] - whole(it["target"]) if not sell and it.get("target") else 0
+        return out("orders", f"订单状态待重新确认：{old}，更新记录前不给数量"
+                   + (f"；当时成交加挂单比整股上限 {whole(it['target'])} 股多 {over:g} 股，一并核对" if over > SAME else ""))
     if not checked and (not sell or u["left"]):
         return out("unchecked", todo)
     return out("ok")
@@ -419,7 +464,7 @@ def lines(items: list[dict]) -> list[str]:
         d, o = decide(it, items), it.get("order")
         text = headline(it, d)
         if o:
-            text += f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
+            text += f"。订单（{'历史记录，' if stale(o, rec.ny_now()) else ''}{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
         if it.get("review") and not it["key"].startswith(("sell:", "restore:")):
             text += f"（{it['review']}，仍需核对）"
         if o and o["working"] and is_core_item(it):
@@ -438,6 +483,9 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         it = ledger().get(key)
         if not it or it["closed"]:
             raise SystemExit(f"没有开着的事项 {key}；开着的：{'、'.join(x['key'] for x in open_items()) or '无'}")
+        core = it.get("core") or 0.0
+        if scout_behind and (not key.startswith("restore:") or filled <= core + SAME):
+            raise SystemExit(f"--scout-behind 只用于买回，而且券商累计成交要多于 Scout 记录的 {core:g} 股")
         base, prev = it.get("origin"), it.get("order")    # shares held at the trigger
         if prev and filled < prev["filled"] and not correct:
             raise SystemExit(f"累计成交不能变小：上次记录 {prev['filled']:g} 股；上次记错了就加 --correct，并在依据里写明")
@@ -446,7 +494,7 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         if settled and (working or not it.get("ended") and (key.startswith(("sell:", "filter:")) or key.startswith("restore:") and not it.get("review"))):
             raise SystemExit("不能结清：还有挂单，或 Scout 还没有这笔成交（先补录；卖出以 Scout 持仓记录为准）")
         append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip(),
-                **({"corrects": prev["filled"]} if correct and prev else {}), **({"scout_behind": True} if scout_behind else {})})
+                **({"corrects": prev["filled"]} if correct and prev else {}), **({"behind": core} if scout_behind else {})})
         if settled:
             append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
         elif it.get("ended") and not loose(ledger()[key]):
@@ -553,17 +601,26 @@ def show(items: list[dict]) -> None:
         print("规则要求的动作：无（持仓、止损、大盘过滤都已读到）")
 
 
-def show_last() -> int:
+def show_last(view: bool = False) -> int:
+    """The open items without Scout: first, so that a due sale is never lost, and without a share count. `view` only looks
+    at the local record; otherwise this is the answer to a read that failed, and is remembered as one."""
+    if not view and not (unread() or "").startswith("最近一次没读到"):
+        mark_read("Scout 没读到")
     got = latest()
     when = got[1]["made"][:16].replace("T", " ") if got else "从未成功"
-    print(f"⚠️ 待执行（有条件）：执行状态未知，这次没读到 Scout；最后一次核对 {when} 纽约。先看券商持仓和挂单")
     for ln in lines(open_items()):
         print(ln)
-    return 2
+    print(f"只看本地记录；最后一次核对 {when} 纽约" if view else
+          f"⚠️ 待执行（有条件）：执行状态未知，这次没读到 Scout；最后一次核对 {when} 纽约，之后可能有新的待办。先看券商持仓和挂单")
+    return 0 if view else 2
 
 
 async def check() -> int:
-    snap = json.loads(json.dumps(await snapshot(), ensure_ascii=False, default=str))
+    try:
+        snap = json.loads(json.dumps(await snapshot(), ensure_ascii=False, default=str))
+    except Exception as exc:                          # the type only: a message may carry the database address
+        mark_read(type(exc).__name__)
+        return show_last()
     path = save(snap)
     show(merge(snap))
     print(f"数据：{path}（Scout {snap['session']} 收盘）")
@@ -573,7 +630,7 @@ async def check() -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("last")
+    sub.add_parser("last").add_argument("--view", action="store_true", help="look at the local record; not a failed read")
     n = sub.add_parser("note")
     n.add_argument("--key", required=True)
     n.add_argument("--filled", type=float, required=True, help="cumulative shares filled")
@@ -591,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
         show(open_items())
         return 0
     if a.cmd == "last":
-        return show_last()
+        return show_last(a.view)
     if a.cmd == "note":
         add_note(a.key, a.filled, a.working, a.evidence, a.settled, a.correct, a.scout_behind)
         show(open_items())
