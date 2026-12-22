@@ -60,6 +60,12 @@ class Monthly(unittest.TestCase):
     def test_restore_only_after_flip(self):
         self.assertIn("买回", execution.actions([], ON, NOW)[0]["text"])
         self.assertFalse(execution.actions([], {"off": False}, NOW))
+        cash = {**portfolio.DEFAULTS, "account_size": 10000, "satellite_max_pct": .25, "satellite_used": 0, "core_used": 0}
+        self.assertIn("约 75 股", execution.actions([], {**ON, "close": 100.0}, NOW, cash)[0]["text"])
+        old = execution.actions([], {**ON, "since": date(2026, 4, 30), "close": 100.0}, NOW, cash)
+        self.assertEqual([x["key"] for x in old], ["restore:2026-04-30"])
+        self.assertIn("不是新的买回信号", old[0]["text"])
+        self.assertNotRegex(old[0]["text"], r"\d 股|\$")
         self.assertIn("勿重复买入", execution.actions([SPY], ON, NOW)[0]["text"])
         self.assertFalse(execution.actions([SPY], ON, NOW + timedelta(days=6)))
         self.assertFalse(execution.actions([{**SPY, "ticker": "QQQ", "plan": {}}], OFF, NOW))

@@ -74,6 +74,11 @@ def actions(held, mf, now=None, settings=None):
         rows.append({"key": f"reconcile:{mf['since']}", "text": "⚠️ 待执行（有条件）：过滤刚恢复，已有核心仓，核对部分成交和挂单，勿重复买入", "buttons": []})
     elif not core and not mf["off"] and mf.get("since"):
         d = date.fromisoformat(str(mf["since"]))
+        if str(d) != str(mf.get("month_end")):          # an old recovery is a question about the record, not a signal
+            rows.append({"key": f"restore:{d}", "text": f"⚠️ 待执行（有条件）：核对核心仓，不是新的买回信号。Scout 无核心持仓，但过滤恢复是 {d} 的旧信号，"
+                         f"最近的月末判定（{mf.get('month_end')}）没有新的恢复。先核对券商持仓和 Scout 记录；"
+                         "确认是当时没做完的买回，再按券商净值和可用现金重算股数", "buttons": []})
+            return rows
         sz = restore_size(settings, mf.get("close"))
         qty = (f"按你设置的账户规模和卫星上限，核心缺口约 ${sz['room']:,.0f}，按 {mf['month_end']} 收盘 {sz['price']:.2f} "
                f"约 {sz['shares']} 股（估算；以券商净值、可用现金和当时价格重算）" if sz else "股数待核：缺账户规模或收盘价")
