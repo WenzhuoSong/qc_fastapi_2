@@ -13,13 +13,16 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
   "done" click or a theoretical open price is not a fill.
 - Broker access is **not** connected for positions and orders. The evidence is what the user says the broker shows:
   `analyst_due note --key <key> --filled <cumulative shares> --working <shares in orders now> --evidence "用户 22:10：…"`.
-  A cancel is `--working 0`. Partial fills: only the uncovered rest is still due; working shares are never ordered twice.
+  A cancel is `--working 0`. A count entered wrong: the right one with `--correct` and the reason. Partial fills: only the uncovered rest is still due; working shares are never ordered twice.
   Always the **cumulative** fills since the trigger, whether or not Scout already has them.
 - A restore stays open until the core is within one share of the target that `analyst_spy restore` fixed from the broker's net
   value, or the user says it is finished: `analyst_due note … --working 0 --settled`. Scout's account setting never closes it.
 - 「核对核心仓，不是新的买回信号」: the core is empty but the latest month-end decision was not a recovery, or this recovery was
   already handled. It is a question about the record; no share count, not even Scout's estimate. Only when the user says the
   buy-back was never finished: `analyst_due confirm-restore --key <key> --evidence "用户 …"`.
+- 「信号已结束」: the filter turned again or the shares are gone, but an order or a fill on record is unaccounted for. No new
+  order for it; ask what the broker shows, note it, and it closes once broker and Scout agree. Never drop it as outdated.
+- 「余仓待核」: Scout's holding and its sells did not agree while being read → rerun `analyst_due`; no share count until then.
 - 「订单状态待重新确认」: the note is from another day or from before the open → ask what the broker shows now.
 - A fill the user reported but Scout has not recorded shows 请补录 (Telegram: tell Scout about the sale).
 
@@ -41,7 +44,9 @@ series, no disagreement.
 - **First record what the broker shows** (`analyst_due note`, same day, even when both are 0). Both quantity commands start
   from that ledger; no note, a note from before the open with orders working, or a Scout record that does not fit it →
   no number. Never add up shares by hand beside the tool.
-- Sell: `analyst_spy sell <T>` → shares held at the trigger − cumulative fills − working orders.
+- Sell: `analyst_spy sell <T>` → shares held at the trigger − cumulative fills − working orders, after the trigger is recomputed:
+  SPY needs a known filter and 一致, a stock its own stop with the same first trigger day (SPY's data never holds it up).
+  Otherwise no new quantity: the ⚠️ line stays first, `Scout 记录持有` is what is recorded, not what to order.
 - Restore after risk off: `analyst_spy restore --net-value <USD> --cash <USD available> --working <SPY shares in buy
   orders>` with the broker's numbers from the user (`--cash-net-of-orders yes|no` when orders are working). Any unknown
   input, no open restore item, or a recomputation that is not 一致 → no number, 股数待核. Scout's own reminder shows an estimate from the account setting, marked 估算.
@@ -63,9 +68,10 @@ limit: say so when the stock gaps. Clocks: Scout prints New York and Singapore t
 
 From 10 sessions before: C and A carry the distance to the line. On the last session (watch early closes; the close is
 13:00 then): C runs `analyst_due` and `analyst_spy check` after the final close and gives both outcomes for the next open.
-State Street's NAV file runs a session late, so the decision evening first gives 待核「发行方净值还没更新」: find that day's
-SPY close on a page outside Yahoo, open it, and rerun `analyst_spy check --close <price> --source <url>` (also on `restore`).
-It is refused when it differs from Yahoo's or more than one day is missing. Rerun without it once the file has the day.
+State Street's NAV file runs a session late, so on the decision evening the tool reads that day's close itself from
+stockanalysis.com (ticker, date and price on the page) as the second source and names it. If it could not, the result is 待核:
+open another page outside Yahoo and rerun `analyst_spy check --close <price> --source <url> --quote "<its own words with the
+date and the price>"` (also on `restore`); the page is opened and checked. Rerun without it once the file has the day.
 Previously on, close strictly below the line → core to cash at the next open. Previously off, close at or above → restore check.
 Equal is on. No decision from an intraday or after-hours price.
 
