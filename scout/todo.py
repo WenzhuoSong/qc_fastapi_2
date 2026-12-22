@@ -63,7 +63,7 @@ async def items(today: date) -> list[dict]:
 
     held = await portfolio.trades(open_only=True)
     mf = await market_filter.current()
-    urgent = execution.actions(held, mf)
+    urgent = execution.actions(held, mf, settings=await portfolio.get_settings())
     out = [(0, row) for row in urgent]
     if out:                            # a stop to act on: the user's own record of stop signals beside it
         from scout import behavior

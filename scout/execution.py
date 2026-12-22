@@ -1,4 +1,5 @@
 """Rebuild actionable reminders from current data, independently of research and prior deliveries."""
+import math
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,23 @@ def deadline(trigger, now):
     return f"{due:%Y-%m-%d %H:%M} 美东（新加坡 {due.astimezone(ZoneInfo('Asia/Singapore')):%m-%d %H:%M}），{phase}"
 
 
-def actions(held, mf, now=None):
+# Verified 2026-12-22. NYSE Arca (SPY) and NYSE: opening-auction orders cannot be cancelled from 09:29 and are refused
+# from 09:29:55 (nyse.com/trade/auctions); Nasdaq through IBKR: no cancel after 09:25, in before 09:28
+# (interactivebrokers.com loo.php). 09:25 is before every one of them. What the user's broker accepts is its own matter.
+HOW = "要按计划的开盘价成交，用开盘市价单（MOO），美东 09:25 前挂好（之后可能不能改撤），以券商页面为准"
+
+
+def restore_size(settings, price):
+    """The core room under the user's own split (portfolio.core_room) in whole shares at a reference price."""
+    if not settings or not price or price <= 0:
+        return None
+    room = portfolio.core_room(settings)
+    if room is None:
+        return None
+    return {"room": room, "shares": math.floor(room / price), "price": price}
+
+
+def actions(held, mf, now=None, settings=None):
     """One row per unsatisfied exit. No inference of broker fills from message status."""
     now = (now or datetime.now(MARKET_TZ)).astimezone(MARKET_TZ)
     rows = []
@@ -49,7 +66,7 @@ def actions(held, mf, now=None):
             reason = pending.get("why", "止损触发")
         prefix = "⚠️ 待执行（有条件，先核实过滤及生效日）" if conditional else "⚠️ 待执行"
         rows.append({"key": f"sell:{t['id']}:{d}", "id": t["id"],
-                     "text": f"{prefix}：{tk} {d} {reason}，卖出记录余仓 {rem:g} 股转现金。计划开盘 {deadline(d, now)}",
+                     "text": f"{prefix}：{tk} {d} {reason}，卖出记录余仓 {rem:g} 股转现金。计划开盘 {deadline(d, now)}。{HOW}",
                      "buttons": [(f"核对 {tk} 成交", f"sd:{t['id']}")]})
     if not mf:
         rows.append({"key": "filter:unknown", "text": "⚠️ 待执行（有条件）：核验 SPY 数据与原订单，过滤未知，暂停新买", "buttons": []})
@@ -57,7 +74,10 @@ def actions(held, mf, now=None):
         rows.append({"key": f"reconcile:{mf['since']}", "text": "⚠️ 待执行（有条件）：过滤刚恢复，已有核心仓，核对部分成交和挂单，勿重复买入", "buttons": []})
     elif not core and not mf["off"] and mf.get("since"):
         d = date.fromisoformat(str(mf["since"]))
-        rows.append({"key": f"restore:{d}", "text": f"⚠️ 待执行（有条件）：{d} 过滤恢复，Scout 无核心持仓。核实券商仍空仓、挂单和现金后按计划核对 SPY 买回，{deadline(d, now)}",
+        sz = restore_size(settings, mf.get("close"))
+        qty = (f"按你设置的账户规模和卫星上限，核心缺口约 ${sz['room']:,.0f}，按 {mf['month_end']} 收盘 {sz['price']:.2f} "
+               f"约 {sz['shares']} 股（估算；以券商净值、可用现金和当时价格重算）" if sz else "股数待核：缺账户规模或收盘价")
+        rows.append({"key": f"restore:{d}", "text": f"⚠️ 待执行（有条件）：{d} 过滤恢复，Scout 无核心持仓。核实券商仍空仓、挂单和现金后按计划核对 SPY 买回，{deadline(d, now)}。{qty}。{HOW}",
                      "buttons": []})
     return rows
 
@@ -88,7 +108,7 @@ async def watchdog(day, phase):
 
     held = await portfolio.trades(open_only=True)
     mf = await market_filter.current()
-    rows = actions(held, mf)
+    rows = actions(held, mf, settings=await portfolio.get_settings())
     result = {}
     for row in rows:
         key = f"due:{day}:{phase}:{row['key']}"

@@ -1,0 +1,123 @@
+"""Combined exposure and fixed stress cases for the weekly review (plan_claude_analyst_v1, P2).
+
+    .venv/bin/python -m scout.jobs.analyst_risk [--b0 journal/data/b0_holdings.json]
+
+Starts from the latest `analyst_due` snapshot. Looks through SPY with State Street's own daily holdings file, so a
+stock held directly and inside SPY is counted once with both parts shown. B0 is included only from a file the user
+supplies ({"asof": "YYYY-MM-DD", "holdings": [{"ticker": "X", "value_usd": 123.0}]}); without it the output says B0 is
+missing and gives no combined total. The shocks are illustrations fixed here, not rules, limits or forecasts, and no
+stop is assumed to fill at its price.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from scout.jobs import analyst_record as rec
+
+SHOCKS = {"核心 −10%，卫星 −20%": (0.10, 0.20), "核心 −20%，卫星 −35%": (0.20, 0.35)}
+GAP = 0.25                     # a single satellite opening this much lower, past its stop
+SPY_LIKE = {"SPY", "VOO", "IVV", "SPLG"}    # the same index: State Street's SPY weights stand for all four
+
+
+def parse_holdings(rows: list[list[str]]) -> tuple[str | None, dict[str, float]]:
+    asof, out = None, {}
+    for r in rows:
+        m = re.search(r"As of (\d{2}-[A-Z][a-z]{2}-\d{4})", " ".join(r))
+        if m:
+            asof = datetime.strptime(m[1], "%d-%b-%Y").date().isoformat()
+        if len(r) >= 5 and re.fullmatch(r"[A-Z][A-Z.]{0,6}", r[1] or ""):
+            try:
+                w = float(r[4]) / 100
+            except ValueError:
+                continue
+            if 0 < w < 1:
+                out[r[1]] = out.get(r[1], 0.0) + w
+    return asof, out
+
+
+def load_b0(path: Path | None) -> dict | None:
+    if not path:
+        return None
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if not d.get("asof") or not isinstance(d.get("holdings"), list):
+        raise SystemExit("B0 文件要有 asof 和 holdings")
+    out: dict[str, float] = {}
+    for h in d["holdings"]:
+        v = h.get("value_usd")
+        if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            raise SystemExit(f"B0 持仓 {h.get('ticker')} 的 value_usd 无效")
+        out[h["ticker"].upper()] = out.get(h["ticker"].upper(), 0.0) + float(v)
+    return {"asof": d["asof"], "values": out}
+
+
+def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> dict:
+    account = snap["settings"].get("account_size")
+    missing = [h["ticker"] for h in snap["holdings"] if not h.get("last_close")]
+    direct: dict[str, dict] = {}
+    for h in snap["holdings"]:
+        if h.get("last_close"):
+            d = direct.setdefault(h["ticker"], {"value": 0.0, "core": h["core"], "sector": h.get("sector")})
+            d["value"] += h["last_close"] * h["remaining"]
+    core = sum(d["value"] for d in direct.values() if d["core"])
+    sat = sum(d["value"] for d in direct.values() if not d["core"])
+    through = sum(d["value"] for t, d in direct.items() if t in SPY_LIKE)
+    names = []
+    for t, d in direct.items():
+        if d["core"]:
+            continue
+        inside = through * weights.get(t, 0.0) if weights else None
+        b = b0["values"].get(t, 0.0) if b0 else None
+        names.append({"代码": t, "板块": d["sector"], "直接持有": d["value"], "SPY 内": inside, "B0": b,
+                      "已知合计": d["value"] + (inside or 0) + (b or 0)})
+    cap = snap["settings"].get("satellite_max_pct")
+    out = {"账户（用户设置的规模）": account, "核心": core, "卫星": sat, "缺价": missing, "个股": names,
+           "卫星剩余额度": account * cap - sat if account and cap is not None and not missing else None,
+           "B0 覆盖": f"{b0['asof']}，{len(b0['values'])} 只" if b0 else "未提供：以下都不含 B0，不能当作全部资产"}
+    if b0:
+        out["B0 与 Scout 重复的个股"] = sorted(set(b0["values"]) & {n["代码"] for n in names})
+        out["B0 总额"] = sum(b0["values"].values())
+    cases = []
+    for label, (c, s) in SHOCKS.items():
+        loss = core * c + sat * s
+        cases.append({"情景": label, "损失": loss, "占账户": loss / account if account else None, "最大来源": "核心" if core * c >= sat * s else "卫星"})
+    for n in names:
+        loss = n["直接持有"] * GAP
+        cases.append({"情景": f"{n['代码']} 开盘跳空 −{GAP:.0%}，越过止损", "损失": loss, "占账户": loss / account if account else None,
+                      "最大来源": n["代码"]})
+    out["压力情景"] = cases if not missing else []
+    out["说明"] = "情景幅度是固定示例，不是规则或预测；没有假设止损按价成交" + ("；有持仓缺价，不给组合情景" if missing else "")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    from scout.jobs import analyst_due, analyst_spy
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--b0", type=Path)
+    a = ap.parse_args(argv)
+    got = analyst_due.latest()
+    if not got:
+        raise SystemExit("先跑 analyst_due（没有 Scout 快照）")
+    path, snap = got
+    asof = weights = None
+    try:
+        asof, weights = parse_holdings(analyst_spy.sheet(analyst_spy.download("holdings-daily-us-en-spy.xlsx")))
+    except Exception as exc:
+        print(f"SPY 成分没有取到（{type(exc).__name__}）：SPY 内重叠未知")
+    r = {"made": rec.ny_now().isoformat(timespec="seconds"), "Scout 收盘": snap["session"], "SPY 成分日期": asof,
+         **exposure(snap, weights or None, load_b0(a.b0))}
+    out = rec.JOURNAL / "data" / f"risk_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"
+    rec.write_atomic(out, json.dumps(r, ensure_ascii=False, indent=1))
+    print(json.dumps(r, ensure_ascii=False, indent=1))
+    print(f"数据：{out}（来自 {path}）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,112 @@
+"""A manufacturer with its own finance company, split into its parts (plan_claude_analyst_v1, P1.2; after the DE error).
+
+    .venv/bin/python -m scout.jobs.analyst_parts journal/data/parts_DE_input.json --price 627.04
+
+Consolidated P/E and EV/EBITDA mix a factory with a lender. This reads the two apart from the company's own
+consolidating statements and works backwards: market value less the finance arm on a small fixed range of price / book
+gives what the market pays for the equipment business, on its latest and its average reported profit. It states no
+fair value, picks no exit multiple and gives no buy or sell verdict.
+
+Input file (figures in millions as filed; every figure must stand in a quote copied from the filing, and the tool
+opens the page and looks for each quote itself; one figure that cannot be confirmed stops the run):
+{"ticker": "DE", "fiscal_end": "2026-11-01", "url": "https://www.sec.gov/…",
+ "figures": {"equipment_net_income": {"values": [3975, 4137, 6404], "quote": "…"}, "finance_net_income": {…},
+             "finance_equity": {"values": [7077, 7069], "quote": "…"}, "equipment_debt": {…}, "equipment_cash": {…},
+             "due_from_finance": {…}, "diluted_shares": {"values": [271.0], "quote": "…"}}}
+Values run from the latest year back. Equipment profit needs at least three years; a cyclical's single year is not a
+basis.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import re
+import sys
+from datetime import date
+from pathlib import Path
+
+from scout.jobs import analyst_record as rec
+
+NEED = {"equipment_net_income": 3, "finance_net_income": 1, "finance_equity": 2, "equipment_debt": 1, "equipment_cash": 1,
+        "due_from_finance": 1, "diluted_shares": 1}
+BOOK_RANGE = (0.8, 1.0, 1.2, 1.5)     # a sensitivity, fixed here; not an estimate of the right multiple
+MAX_AGE = 400
+
+
+def validate(d: dict, page: str | None, today: date) -> list[str]:
+    from scout.jobs.analyst_source import status_of
+
+    bad = []
+    if page is None:
+        return ["申报页面打不开，不能计算"]
+    age = (today - date.fromisoformat(d["fiscal_end"])).days
+    if not 0 <= age <= MAX_AGE:
+        bad.append(f"财年末 {d['fiscal_end']} 距今 {age} 天，不是最近一份年报")
+    for k, n in NEED.items():
+        f = d["figures"].get(k)
+        if not f:
+            bad.append(f"缺 {k}")
+            continue
+        vals = f.get("values") or []
+        if len(vals) < n or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
+            bad.append(f"{k} 至少要 {n} 个有效数字")
+            continue
+        quoted = [abs(float(x.replace(",", ""))) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", f.get("quote", ""))]
+        # shown values may be sums of quoted lines only when the parts are given
+        parts = f.get("parts")
+        if parts:
+            if any(abs(sum(p) - v) > 1e-6 for p, v in zip(parts, vals)) or len(parts) != len(vals):
+                bad.append(f"{k} 的分项加总不等于所填数字")
+            need = [abs(x) for p in parts for x in p]
+        else:
+            need = [abs(v) for v in vals]
+        if any(not any(abs(q - v) < 1e-6 for q in quoted) for v in need):
+            bad.append(f"{k} 的数字不在引文里")
+        elif status_of(f["quote"], page)[0] != "verified":
+            bad.append(f"{k} 的引文在申报页面里找不到")
+    return bad
+
+
+def compute(d: dict, price: float) -> dict:
+    f = {k: v["values"] for k, v in d["figures"].items()}
+    cap = price * f["diluted_shares"][0]
+    eq, latest = f["equipment_net_income"], f["equipment_net_income"][0]
+    mean = sum(eq) / len(eq)
+    net_debt = f["equipment_debt"][0] - f["equipment_cash"][0] - f["due_from_finance"][0]
+    rows = []
+    for pb in BOOK_RANGE:
+        left = cap - pb * f["finance_equity"][0]
+        rows.append({"金融子公司市净率": pb, "金融子公司价值": pb * f["finance_equity"][0], "设备业务隐含股权价值": left,
+                     "÷ 最近一年利润": left / latest if latest > 0 else None, f"÷ {len(eq)} 年平均利润": left / mean if mean > 0 else None})
+    return {"ticker": d["ticker"], "财年末": d["fiscal_end"], "价格": price, "市值（百万）": cap,
+            "金融子公司 ROE": f["finance_net_income"][0] / (sum(f["finance_equity"][:2]) / 2),
+            "设备业务利润（最近年起）": eq, "设备业务净负债（扣除金融子公司欠款）": net_debt, "隐含倍数": rows,
+            "说明": "反推，不是目标价：市净率是固定的敏感性范围；倍数是设备业务股权价值 ÷ 归母净利润，已含其净负债的影响；"
+                  "平均利润只是已报告年份的平均，不等于周期中值；稀释股数是年报的全年加权数，不是今天的股数"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    from scout.jobs import analyst_source
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("input", type=Path)
+    ap.add_argument("--price", type=float, required=True)
+    a = ap.parse_args(argv)
+    d = json.loads(a.input.read_text(encoding="utf-8"))
+    if not math.isfinite(a.price) or a.price <= 0:
+        raise SystemExit("--price 无效")
+    bad = validate(d, asyncio.run(analyst_source.fetch(d["url"])), rec.ny_now().date())
+    if bad:
+        raise SystemExit("不计算：" + "；".join(bad))
+    r = {"made": rec.ny_now().isoformat(timespec="seconds"), "来源": d["url"], "输入文件": str(a.input), **compute(d, a.price)}
+    out = rec.JOURNAL / "data" / f"parts_{d['ticker']}_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"
+    rec.write_atomic(out, json.dumps(r, ensure_ascii=False, indent=1))
+    print(json.dumps(r, ensure_ascii=False, indent=1))
+    print(f"数据：{out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

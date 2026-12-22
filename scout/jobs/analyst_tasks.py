@@ -25,6 +25,35 @@ JOURNAL = Path("journal")
 # all seven scheduled tasks exist from here on (W's log stamp, E and the weekend reviews started later than C);
 # earlier days are history, not misses
 TRACKED_FROM = {"sessions": date(2026, 12, 16), "weekends": date(2026, 12, 19)}
+# What is owed when, by New York session. Change it on the day a task is paused, resumed or moved, or a task that is
+# not supposed to run is reported as missed: B was paused 2026-12-21, E became weekly (Friday's session) the same day.
+PAUSED = {"B 盘中": [(date(2026, 12, 21), None)]}
+WEEKLY = {"E 机会": date(2026, 12, 21)}
+
+
+def owed(task: str, d: date) -> bool:
+    from scout.market_calendar import next_us_equity_trading_day
+
+    if any(a <= d and (b is None or d <= b) for a, b in PAUSED.get(task, [])):
+        return False
+    since = WEEKLY.get(task)
+    if since and d >= since:                 # the week's last session (Thursday when Friday is a holiday)
+        return next_us_equity_trading_day(d).isocalendar()[:2] != d.isocalendar()[:2]
+    return True
+
+
+def label(task: str, d: date, ok: bool) -> tuple[str, bool]:
+    """(cell, missed). The run log says how a run went; without an entry only the file is known."""
+    from scout.jobs import analyst_runs
+
+    if not owed(task, d):
+        return ("✅" if ok else "—"), False
+    how = analyst_runs.outcome(task[0], d.isoformat())
+    if how == "补跑":
+        return "🕘 补跑", False
+    if how in ("失败", "中断"):
+        return f"❌ {how}", True
+    return ("✅", False) if ok or how == "按时" else ("❌", True)
 
 
 def _has(path: Path, pattern: str | None = None) -> bool:
@@ -99,8 +128,9 @@ def report(today: date, days: int) -> tuple[str, list[str]]:
     missed = []
     for d in sorted(trading):
         st = day_status(d, stamps)
-        lines.append(f"| {d} | " + " | ".join("✅" if v else "❌" for v in st.values()) + " |")
-        missed += [f"{d} {k}" for k, v in st.items() if not v]
+        cells = {k: label(k, d, v) for k, v in st.items()}
+        lines.append(f"| {d} | " + " | ".join(c for c, _ in cells.values()) + " |")
+        missed += [f"{d} {k}" + (f"（{c[2:]}）" if c[2:] else "") for k, (c, bad) in cells.items() if bad]
     sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if d + timedelta(days=(5 - d.weekday()) % 7) < today
                    and d + timedelta(days=(5 - d.weekday()) % 7) >= TRACKED_FROM["weekends"]})
     weekend_count = 0
@@ -112,8 +142,8 @@ def report(today: date, days: int) -> tuple[str, list[str]]:
             lines.append(f"- {sat} 周末 {k}：{'✅' if v else '❌'}")
             if not v:
                 missed.append(f"{sat} {k}")
-    owed = len(trading) * 5 + weekend_count
-    lines.append(f"\n完成 {owed - len(missed)} / {owed}（盘前按纽约开盘前标题，持仓按周六快照逐只核对卫星仓，缺快照按未核实计，不代表消息送达）。")
+    due = sum(owed(k, d) for d in trading for k in day_status(d, stamps)) + weekend_count
+    lines.append(f"\n完成 {due - len(missed)} / {due}（— 为当天不该跑：停用或改为每周；盘前按纽约开盘前标题，持仓按周六快照逐只核对卫星仓，缺快照按未核实计，不代表消息送达）。")
     h = hook_summary(min(trading) if trading else today)
     lines.append(f"检查钩子（同一时段）：最终回答 {h['answers']} 条，第一次就通过 {h['first_pass']} 条；结果计数 {h['outcomes']}")
     if h["rejections"]:

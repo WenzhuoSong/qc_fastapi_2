@@ -2,7 +2,7 @@
 
 `python -m scout.jobs.analyst_source add --run <run_id> --url URL --quote "sentence copied from the page"
  [--outlet NAME] [--published YYYY-MM-DD]` opens the page itself (SEC hosts with the EDGAR user agent), looks for the
-quote with `external_facts.check` (letters / digits / CJK; exact, or close = ≥ 90 % of the words and every number)
+quote with `external_facts.check` (letters / digits / CJK; exact, or close = ≥ 90 % of the words and every number within one stretch of the page)
 and appends the source to `journal/sources.jsonl` with an id S<n> and a status:
 - verified — the quote is on the page: a note may cite it as `[来源:S<n>]` behind a number the quote contains;
 - unreachable — the page could not be read (paywall, block, PDF): may be cited only as 有报道称 outside decision
@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import re
 import sys
 from datetime import datetime
 from urllib.parse import urlparse
@@ -27,6 +28,7 @@ SEC_UA = "scout-analyst research contact@example.com"
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/124 Safari/537.36")
 CITABLE = ("verified",)
+SEC_MAX = 30_000_000
 
 
 def load() -> list[dict]:
@@ -52,8 +54,20 @@ async def fetch(url: str) -> str | None:
 
     host = urlparse(url).netloc.lower()
     ua = SEC_UA if host.endswith("sec.gov") else BROWSER_UA
-    async with httpx.AsyncClient(timeout=25, follow_redirects=True,
+    async with httpx.AsyncClient(timeout=60 if ua == SEC_UA else 25, follow_redirects=True,
                                  headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"}) as client:
+        if ua == SEC_UA:                         # annual reports run past external_facts.MAX_PAGE (DE's 10-K: 10.8 MB)
+            from scout.company_profile import html_text
+
+            try:
+                r = await client.get(url)
+            except httpx.HTTPError:
+                return None
+            kind = r.headers.get("content-type", "")
+            if r.status_code != 200 or len(r.content) > SEC_MAX or not ("html" in kind or "text" in kind):
+                return None
+            text = html_text(r.text)
+            return text if len(text) >= 400 else None
         return await fetch_text(client, url)
 
 
@@ -63,7 +77,27 @@ def status_of(quote: str, page: str | None) -> tuple[str, str | None]:
     if page is None:
         return "unreachable", None
     m = check(quote, page)
+    if m == "close" and not near(quote, page):
+        m = None
     return ("verified", m) if m else ("mismatch", None)
+
+
+def near(quote: str, page: str) -> bool:
+    """A close match must stand in one place: every number of the quote and ≥ 90 % of its words within one stretch of
+    the page. Anywhere on the page is no evidence on an annual report, where almost any number occurs somewhere."""
+    low = re.sub(r"(?<=\d),(?=\d)", "", page.lower())
+    q = re.sub(r"(?<=\d),(?=\d)", "", quote.lower())
+    words, nums = re.findall(r"[a-z]{4,}|[一-鿿]{2,}", q), re.findall(r"\d+(?:\.\d+)?", q)
+    if not words:
+        return False
+    span = 2 * len(quote) + 100
+    anchor = nums[0] if nums else max(words, key=len)
+    for m in re.finditer(rf"(?<![\d.]){re.escape(anchor)}(?!\d)" if nums else re.escape(anchor), low):
+        part = low[max(0, m.start() - span):m.end() + span]
+        found = set(re.findall(r"\d+(?:\.\d+)?", part))
+        if all(n in found for n in nums) and sum(w in part for w in words) / len(words) >= 0.9:
+            return True
+    return False
 
 
 def add(run: str, url: str, quote: str, outlet: str = "", published: str = "", page: str | None = None,
