@@ -17,9 +17,14 @@ railway run -s Postgres .venv/bin/python -m scout.jobs.prod_read scout/jobs/anal
   Always the **cumulative** fills since the trigger, whether or not Scout already has them.
 - One judgement (`analyst_due.decide`) stands behind the reminder and both calculators. 「待核，暂不给新增数量」 names the cause; say it
   as printed and never add a share count or a sell / buy instruction from another place, Scout's push included.
-- A restore stays open until target, broker and Scout agree (within one share of the target that `analyst_spy restore` fixed from
-  the broker's net value; broker fills = Scout's record, in both directions), or the user explains the difference:
-  `analyst_due note … --working 0 --settled`. Scout's account setting never closes it.
+- `analyst_spy check`, `restore` and `sell` write their outcome to the ledger, and the latest one counts: a lost source or a conflict takes
+  the share count back, an agreement gives it again. An agreement holds for its New York day only. When these commands print
+  「待办（按这次复算更新，以这里为准）」, those lines replace the ones `analyst_due` printed before. 「Scout 记录余仓 N 股，不是下单数量」 is what it says.
+- A restore stays open until target, broker and Scout agree (the whole-share limit under the target that
+  `analyst_spy restore` fixed from the broker's net value: 81.8 is 81, first order and last; broker fills = Scout's record), or the user explains the difference:
+  `analyst_due note … --working 0 --settled`. Shares over the limit are a question for the user, never a reverse trade.
+- Broker fills above Scout's core: no new shares until the user confirms they are only not recorded in Scout yet (`note …
+  --scout-behind`, then the broker's count is used). Scout above the broker is never explained by that. Scout's account setting never closes it.
 - 「核对核心仓，不是新的买回信号」: the core is empty but the latest month-end decision was not a recovery, or this recovery was
   already handled. It is a question about the record; no share count, not even Scout's estimate. Only when the user says the
   buy-back was never finished: `analyst_due confirm-restore --key <key> --evidence "用户 …"`.
@@ -60,7 +65,7 @@ series, no disagreement.
 - The first valid restore calculation fixes the target in shares; once shares are bought or working it stays. A net value that
   differs by a share or more gives no number: find out which is right, then `--retarget`.
 - A restore needs a recovery that happened: 前月避险 → 当月正常 on the item's own month end, on both series. Normal in both months, or an
-  unknown one, gives no number even when Scout lists a restore. The outcome is kept, so the reminder says the same.
+  unknown one, a missing distribution, a NAV gap or a close within 0.05 % of the line in either month, gives no number even when Scout lists a restore. The outcome is kept, so the reminder says the same.
 - Net value 0 is a figure not read, never a target; cash 0 is possible.
 - Drift from 75 / 25 alone never triggers a purchase.
 
@@ -81,8 +86,9 @@ From 10 sessions before: C and A carry the distance to the line. On the last ses
 State Street's NAV file runs a session late, so on the decision evening the tool reads that day's close itself from
 stockanalysis.com (ticker, date and price on the page) as the second source and names it. If it could not, the result is 待核:
 open another page outside Yahoo and rerun `analyst_spy check --close <price> --source <url> --quote "<its own words with the
-date and the price>"` (also on `restore` and `sell`); the page is opened, and the quote itself must hold SPY, that day, the word close
-and the price — not a high, an after-hours price, a previous close or a page where SPY stands somewhere else. Rerun without it once the file has the day.
+date and the price>"` (also on `restore` and `sell`); the page is opened. Only three forms count: SPY's quote
+header, the day's row of a SPY history table (its Close column), or a plain "SPY closed at <price> on <day>". Expected, adjusted, denied,
+high, after-hours or another ticker's prices are refused. Prefer a history table; refused → look for another page, never reword the quote. Rerun without it once the file has the day.
 Previously on, close strictly below the line → core to cash at the next open. Previously off, close at or above → restore check.
 Equal is on. No decision from an intraday or after-hours price.
 
