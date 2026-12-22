@@ -60,10 +60,11 @@ def load_b0(path: Path | None) -> dict | None:
 
 def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> dict:
     account = snap["settings"].get("account_size")
-    missing = [h["ticker"] for h in snap["holdings"] if not h.get("last_close")]
+    old = {h["ticker"]: h.get("last_date") for h in snap["holdings"] if h.get("last_close") and str(h.get("last_date")) != snap["session"]}
+    missing = [h["ticker"] for h in snap["holdings"] if not h.get("last_close")] + list(old)      # an old price is no price today
     direct: dict[str, dict] = {}
     for h in snap["holdings"]:
-        if h.get("last_close"):
+        if h.get("last_close") and h["ticker"] not in old:
             d = direct.setdefault(h["ticker"], {"value": 0.0, "core": h["core"], "sector": h.get("sector")})
             d["value"] += h["last_close"] * h["remaining"]
     core = sum(d["value"] for d in direct.values() if d["core"])
@@ -84,7 +85,7 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
         names.append({"代码": t, "板块": d["sector"], "直接持有": d["value"], "SPY 内": inside, "B0": b,
                       "已知合计": d["value"] + (inside or 0) + (b or 0)})
     cap = snap["settings"].get("satellite_max_pct")
-    out = {"账户（用户设置的规模）": account, "核心": core, "卫星": sat, "缺价": missing, "个股": names,
+    out = {"账户（用户设置的规模）": account, "核心": core, "卫星": sat, "缺价": missing, "价格过期": old, "个股": names,
            "卫星剩余额度": account * cap - sat if account and cap is not None and not missing else None,
            "B0 覆盖": f"{b0['asof']}，{len(b0['values'])} 只" if b0 else stale or "未提供：以下都不含 B0，不能当作全部资产"}
     if b0:
@@ -103,7 +104,7 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
         cases.append({"范围": "Scout + B0" if b0 else "只含 Scout", "情景": f"{n['代码']} 开盘跳空 −{GAP:.0%}，越过止损", "损失": loss, "占账户": loss / account if account and not b0 else None,
                       "最大来源": n["代码"]})
     out["压力情景"] = cases if not missing else []
-    out["说明"] = "情景幅度是固定示例，不是规则或预测；没有假设止损按价成交" + ("；有持仓缺价，不给组合情景" if missing else "")
+    out["说明"] = "情景幅度是固定示例，不是规则或预测；没有假设止损按价成交" + ("；有持仓缺价或价格不是当天的，没有计入，不给组合情景" if missing else "")
     if held:
         out["说明"] += "；B0 按文件市值，除标普 500 ETF 外的 ETF 没有穿透，现金和挂单没有计入，缺 B0 净值所以不给合并占比"
     return out
@@ -119,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     if not got:
         raise SystemExit("先跑 analyst_due（没有 Scout 快照）")
     path, snap = got
+    if snap["session"] != str(analyst_spy.completed()):
+        raise SystemExit(f"最新的 Scout 快照停在 {snap['session']}，应为 {analyst_spy.completed()}：先重跑 analyst_due")
     asof = weights = None
     try:
         asof, weights = parse_holdings(analyst_spy.sheet(analyst_spy.download("holdings-daily-us-en-spy.xlsx")))

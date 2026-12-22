@@ -16,7 +16,7 @@ import json
 import re
 import sys
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from scout.market_calendar import is_us_equity_trading_day
@@ -29,6 +29,15 @@ TRACKED_FROM = {"sessions": date(2026, 12, 16), "weekends": date(2026, 12, 19)}
 # not supposed to run is reported as missed: B was paused 2026-12-21, E became weekly (Friday's session) the same day.
 PAUSED = {"B 盘中": [(date(2026, 12, 21), None)]}
 WEEKLY = {"E 机会": date(2026, 12, 21)}
+
+
+# New York time by which a task has had its run for a session that has just closed (Singapore morning runs, winter clock)
+READY = {"A": time(9, 30), "C": time(20, 0), "W": time(20, 30), "E": time(21, 0)}
+
+
+def pending(task: str, d: date, at: datetime | None) -> bool:
+    """Its slot for session `d` has not passed yet: neither done nor missed."""
+    return bool(at) and d == at.date() and at.time() < READY.get(task[0], time(9, 30))
 
 
 def owed(task: str, d: date) -> bool:
@@ -119,16 +128,20 @@ def hook_summary(since: date) -> dict:
             "rejections": [p for e in rows if e.get("outcome") == "reject" for p in e.get("problems", [])[:2]][-8:]}
 
 
-def report(today: date, days: int) -> tuple[str, list[str]]:
+def report(today: date, days: int, at: datetime | None = None) -> tuple[str, list[str]]:
+    """The last `days` completed sessions; with `at` (New York) today's counts once it has closed."""
+    from scout.market_filter import completed
+
     stamps = stamped_sessions()
-    trading = [today - timedelta(days=i) for i in range(1, days * 2 + 1)]
+    first = 0 if at and completed(at) == today else 1
+    trading = [today - timedelta(days=i) for i in range(first, days * 2 + 1)]
     trading = [d for d in trading if is_us_equity_trading_day(d) and d >= TRACKED_FROM["sessions"]][:days]
     lines = ["| 交易日（纽约） | " + " | ".join(day_status(today, stamps)) + " |",
              "|---" * 6 + "|"]
     missed = []
     for d in sorted(trading):
         st = day_status(d, stamps)
-        cells = {k: label(k, d, v) for k, v in st.items()}
+        cells = {k: ("待跑", False) if pending(k, d, at) and not v and owed(k, d) else label(k, d, v) for k, v in st.items()}
         lines.append(f"| {d} | " + " | ".join(c for c, _ in cells.values()) + " |")
         missed += [f"{d} {k}" + (f"（{c[2:]}）" if c[2:] else "") for k, (c, bad) in cells.items() if bad]
     sats = sorted({d + timedelta(days=(5 - d.weekday()) % 7) for d in trading if d + timedelta(days=(5 - d.weekday()) % 7) < today
@@ -142,7 +155,7 @@ def report(today: date, days: int) -> tuple[str, list[str]]:
             lines.append(f"- {sat} 周末 {k}：{'✅' if v else '❌'}")
             if not v:
                 missed.append(f"{sat} {k}")
-    due = sum(owed(k, d) for d in trading for k in day_status(d, stamps)) + weekend_count
+    due = sum(owed(k, d) and (v or not pending(k, d, at)) for d in trading for k, v in day_status(d, stamps).items()) + weekend_count
     lines.append(f"\n完成 {due - len(missed)} / {due}（— 为当天不该跑：停用或改为每周；盘前按纽约开盘前标题，持仓按周六快照逐只核对卫星仓，缺快照按未核实计，不代表消息送达）。")
     h = hook_summary(min(trading) if trading else today)
     lines.append(f"检查钩子（同一时段）：最终回答 {h['answers']} 条，第一次就通过 {h['first_pass']} 条；结果计数 {h['outcomes']}")
@@ -157,9 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--today", help="YYYY-MM-DD (New York; default today)")
     a = ap.parse_args(argv)
     from zoneinfo import ZoneInfo
-    from datetime import datetime
-    today = date.fromisoformat(a.today) if a.today else datetime.now(ZoneInfo("America/New_York")).date()
-    text, missed = report(today, a.days)
+    at = None if a.today else datetime.now(ZoneInfo("America/New_York"))
+    text, missed = report(at.date() if at else date.fromisoformat(a.today), a.days, at)
     print(text)
     print("漏掉：" + ("、".join(missed) if missed else "无"))
     return 0

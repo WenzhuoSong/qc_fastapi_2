@@ -44,6 +44,13 @@ def previous_session(at: datetime) -> date:
     return previous_us_equity_trading_day(d)
 
 
+def too_old(when: datetime, at: datetime) -> str | None:
+    age, now = (at - when).total_seconds() / 60, session_at(at)
+    if now == "盘中" and age > STALE_MINUTES or now == "盘前" and age > PRE_STALE_MINUTES:
+        return f"{age:.0f} 分钟前，只作参考，没有当前报价"
+    return None
+
+
 def row(symbol: str, last: float | None, last_at: datetime | None, closes: dict[date, float],
         adjusted: dict[date, float], currency: str | None, at: datetime) -> dict:
     out: dict = {"代码": symbol, "币种": currency, "来源": "Yahoo（yfinance）"}
@@ -55,10 +62,9 @@ def row(symbol: str, last: float | None, last_at: datetime | None, closes: dict[
         return {**out, "缺": ["报价时间在未来，不用"]}
     ny = last_at.astimezone(rec.NY)
     out.update({"最新": round(last, 4), "报价时间纽约": ny.isoformat(timespec="minutes"), "时段": session_at(ny)})
-    age = (at - last_at).total_seconds() / 60
-    now = session_at(at)
-    if now == "盘中" and age > STALE_MINUTES or now == "盘前" and age > PRE_STALE_MINUTES:
-        out["过时"] = f"{age:.0f} 分钟前，只作参考，没有当前报价"
+    late = too_old(last_at, at)
+    if late:
+        out["过时"] = late
     us = not re.search(r"=F$|=X$|^\^(?:N225|HSI|GDAXI|STOXX)", symbol)
     future = symbol.endswith("=F")
     trade_day = ny.date() + timedelta(days=1) if future and ny.time() >= time(17) else ny.date()   # the evening belongs to the next session
@@ -115,7 +121,18 @@ def manual(text: str, at: datetime) -> dict:
     m = re.fullmatch(r"([\w.^=-]+)=(\d+(?:\.\d+)?)@(\d{1,2}:\d{2})", text.strip())
     if not m:
         raise SystemExit("--manual 的格式：SPY=731.20@09:05（纽约时间）")
-    return {"代码": m[1].upper(), "最新": float(m[2]), "报价时间纽约": f"{at.date()}T{m[3]}", "来源": "IBKR，人工读取"}
+    try:
+        when = datetime.combine(at.astimezone(rec.NY).date(), time.fromisoformat(m[3].zfill(5)), rec.NY)
+    except ValueError:
+        raise SystemExit(f"--manual 的时间无效：{m[3]}")
+    if float(m[2]) <= 0:
+        raise SystemExit("--manual 的价格要大于 0")
+    if when > at + timedelta(minutes=1):
+        raise SystemExit(f"--manual 的时间 {m[3]} 还没到（现在纽约 {at.astimezone(rec.NY):%H:%M}）：填纽约时间")
+    out = {"代码": m[1].upper(), "最新": float(m[2]), "报价时间纽约": when.isoformat(timespec="minutes"), "时段": session_at(when),
+           "来源": "IBKR，人工读取", "缺": ["是否延迟报价未知，没有机器核对"]}
+    late = too_old(when, at)
+    return {**out, "过时": late} if late else out
 
 
 def save(rows: list[dict], at: datetime) -> Path:

@@ -18,6 +18,7 @@ orders (`analyst_due note`, same day), and are refused while a condition or an i
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import math
@@ -37,6 +38,7 @@ KEEP = 0.80
 TIE = 1e-9                  # float noise from the dividend factors is not "strictly below"
 CLOSE_CALL = 0.0005         # within 0.05 % of the line: read the exchange's official close before acting
 NAV_CLOSE = 0.01            # a NAV further than this from the close means a wrong bar or a missing split
+SECOND_CLOSE = "https://stockanalysis.com/etf/spy/history/"     # prints ticker, close and its date in plain text
 SSGA = "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/"
 
 
@@ -203,8 +205,7 @@ def compare(mine: dict, nav: dict | None, scout: dict, last: date) -> dict:
     elif not nav["known"]:
         why.append("发行方净值月末不完整")
     elif nav["decided_on"] != mine["decided_on"]:
-        why.append(f"发行方净值还没更新到 {mine['decided_on']}（通常晚一个交易日）：在 Yahoo 以外的页面查到当天收盘价，"
-                   "用 check --close <价> --source <网址> 再跑")
+        why.append(f"发行方净值还没更新到 {mine['decided_on']}（通常晚一个交易日），也没有核对到第二个来源的收盘价")
     elif nav["off"] != mine["off"]:
         bad = True
         why.append("按发行方净值判定的状态相反")
@@ -229,14 +230,22 @@ def satellite(h: dict, closes: dict[date, float], dividends: dict[date, float]) 
         return {"top": top, "stop": round(KEEP * top, 2) if top else round(KEEP * h["entry"], 2), "hit": hit}
 
     raw, adj = walk(closes), walk(total_return(closes, dividends))
-    last = max(closes)
+    last, d, gaps = max(closes), opened, []
+    while d <= last:
+        if is_us_equity_trading_day(d) and d not in closes:
+            gaps.append(str(d))
+        d += timedelta(days=1)
     out = {"ticker": h["ticker"], "remaining": h["remaining"], "last_date": str(last), "close": closes[last],
            "entry": h["entry"], "raw": raw, "adjusted": adj, "scout_stop": h.get("stop"), "scout_hit": h.get("stop_hit"),
            "distance": raw["stop"] / closes[last] - 1, "pnl_pct": closes[last] / h["entry"] - 1}
     why = []
-    if bool(raw["hit"]) != bool(h.get("stop_hit")):
+    if gaps:
+        why.append(f"缺 {'、'.join(gaps[:5])} 的收盘，首次触发日不能确定")
+    if raw["hit"] and h.get("stop_hit") and raw["hit"] != str(h["stop_hit"]):
+        why.append(f"首次触发日不同：Scout {h['stop_hit']}，未复权复算 {raw['hit']}（执行日随之不同）")
+    elif bool(raw["hit"]) != bool(h.get("stop_hit")):
         why.append(f"触发状态不同：Scout {h.get('stop_hit') or '未触发'}，未复权复算 {raw['hit'] or '未触发'}")
-    if bool(raw["hit"]) != bool(adj["hit"]):
+    if raw["hit"] != adj["hit"]:
         why.append("复权与未复权的触发结论不同，先核对分红口径")
     if h.get("stop") and min(abs(h["stop"] - raw["stop"]), abs(h["stop"] - adj["stop"])) > 0.02:
         why.append(f"止损价不同：Scout {h['stop']:.2f}，复算 {raw['stop']:.2f}（未复权）/ {adj['stop']:.2f}（复权）")
@@ -265,6 +274,8 @@ def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict,
     """Whole SPY shares still to buy after a filter recovery, bounded by cash. Eligibility first (an open restore item,
     both computations agreeing, known orders), the number last; None whenever one of them is missing. Once shares are bought
     or working, the target fixed at the first check stays (a moving price must not turn into buying the drift)."""
+    if item and item.get("ended"):
+        return {"shares": None, "why": f"买回信号已结束（{item['ended']}），不再下新单。{item['pending']}"}
     if not item:
         return {"shares": None, "why": "没有未结的过滤恢复事项：仓位漂移或一直正常都不触发买回"}
     if item.get("block"):
@@ -322,6 +333,8 @@ def sell(snap: dict, ticker: str, items: list[dict], working: float | None = Non
     due = [d for d in snap["due"] if d["key"].startswith("sell:") and d["ticker"] == ticker]
     if not due:
         return {"shares": None, "why": "规则现在不要求卖出"}
+    if any(h["core"] for h in snap["holdings"] if h["ticker"] == ticker) and not (snap["filter"] or {}).get("off"):
+        return {"shares": None, "why": "大盘过滤状态未知或不是避险：保留提醒，核清前不给新增数量"}
     by_key = {x["key"]: x for x in items}
     if working is not None and len(due) > 1:
         return {"shares": None, "why": "这只股票有多笔应卖：逐笔用 analyst_due note 记录，不要传一个合计挂单数"}
@@ -341,6 +354,27 @@ def sell(snap: dict, ticker: str, items: list[dict], working: float | None = Non
     return {"shares": left, "why": f"Scout 余仓 {n:g} 股，减去未入账成交 {filled:g} 股、挂单 {queued:g} 股；以券商为准"}
 
 
+def confirmed(snap: dict, ticker: str, last: date) -> str | None:
+    """Why the trigger of a due sale is not confirmed outside Scout, or None. A stock's stop stands on its own prices; a
+    missing SPY source never holds it up."""
+    ticker = ticker.upper()
+    due = {d["trade_id"]: d["trigger"] for d in snap["due"] if d["key"].startswith("sell:") and d["ticker"] == ticker}
+    held = [h for h in snap["holdings"] if str(h["id"]) in due]
+    if any(h["core"] for h in held):
+        since = str((snap["filter"] or {}).get("since"))
+        if any(due[str(h["id"])] != since for h in held):
+            return f"待办的触发日与过滤转避险日 {since} 不同"
+        r = check({**snap, "holdings": []})
+        return None if r["compare"]["verdict"] == "一致" else f"独立复算{r['compare']['verdict']}：{'；'.join(r['compare']['why'])}"
+    for h in held:
+        s = recheck(h, last)
+        if s.get("error") or s["verdict"] != "一致":
+            return s.get("error") or f"独立复算待核：{'；'.join(s['why'])}"
+        if s["raw"]["hit"] != due[str(h["id"])]:
+            return f"待办的触发日 {due[str(h['id'])]}，复算 {s['raw']['hit'] or '没有触发'}"
+    return None
+
+
 # ── output ──
 
 def render(r: dict) -> list[str]:
@@ -353,6 +387,8 @@ def render(r: dict) -> list[str]:
             out.append(f"{n['month_end']} 收盘要守的线 {n['line']:.4f}，最新 {n['latest']:.2f}，偏离 {n['gap']:+.2%}，还剩 "
                        f"{n['sessions_left']} 个交易日（只是预警，{n['month_end']} 收盘才判定）")
     out.append(f"和 Scout 对照：{r['compare']['verdict']}" + (f"（{'；'.join(r['compare']['why'])}）" if r["compare"]["why"] else ""))
+    if r.get("confirmed_close"):
+        out.append(f"发行方净值还没有 {r['confirmed_close']['day']}：用 {r['confirmed_close']['source']} 上的收盘 {r['confirmed_close']['price']:.2f} 作第二来源")
     for s in r["satellites"]:
         if s.get("error"):
             out.append(f"{s['ticker']}：{s['error']}")
@@ -376,7 +412,47 @@ def with_close(navs: dict[date, float], closes: dict[date, float], last: date, c
     return {**navs, last: close}
 
 
-def check(snap: dict, at: datetime | None = None, close: float | None = None, source: str | None = None) -> dict:
+def page_close(page: str | None, day: date) -> float | None:
+    """The regular close of `day` on a quote page: price, change, then "At close: Dec 21, 2026"."""
+    if not page or not re.search(r"\bSPY\b", page):
+        return None
+    m = re.search(rf"([\d,]+\.\d{{2}})\s*[-+−][\d.,]+\s*\([-+−]?[\d.]+%\)\s*At close:\s*{day:%b} {day.day}, {day.year}", re.sub(r"\s+", " ", page))
+    return float(m[1].replace(",", "")) if m else None
+
+
+def quoted_close(page: str | None, quote: str, close: float, day: date) -> bool:
+    """A price read by hand counts only when the page says SPY and the quote, standing on it, has the price and the day."""
+    from scout.jobs.analyst_source import status_of
+
+    days = (f"{day:%b} {day.day}, {day.year}", f"{day:%B} {day.day}, {day.year}", str(day), f"{day:%m/%d/%Y}", f"{day.month}/{day.day}/{day.year}")
+    return bool(page and re.search(r"\bSPY\b", page) and status_of(quote, page) == ("verified", "exact")
+                and re.search(rf"(?<![\d.,]){close:.2f}(?!\d)", quote) and any(d in quote for d in days))
+
+
+def second_close(day: date, close: float | None, source: str | None, quote: str | None) -> dict | None:
+    from scout.jobs.analyst_source import fetch
+
+    if close is None:
+        price = page_close(asyncio.run(fetch(SECOND_CLOSE)), day)
+        return {"price": price, "source": SECOND_CLOSE, "day": str(day)} if price else None
+    if not re.match(r"https?://[\w-]+(\.[\w-]+)+/", source or "") or re.match(r"https?://([\w.-]+\.)?yahoo\.", source or "") or not quote:
+        raise SystemExit("--close 要带 --source（Yahoo 以外的网址）和 --quote（页面原文，含 SPY 当天日期和价格）")
+    if not quoted_close(asyncio.run(fetch(source)), quote, close, day):
+        raise SystemExit(f"在 {source} 上没有核对到 {day} 收盘 {close:.2f} 的原文：不作为第二来源")
+    return {"price": close, "source": source, "day": str(day), "quote": quote}
+
+
+def recheck(h: dict, last: date) -> dict:
+    try:
+        c, dv = yahoo(h["ticker"], date.fromisoformat(h["opened_on"]) - timedelta(days=7), last)
+        if last not in c:
+            raise ValueError(f"没有 {last} 的收盘")
+        return satellite(h, c, dv)
+    except Exception as exc:
+        return {"ticker": h["ticker"], "error": f"待核：行情没有取到（{exc}）"}
+
+
+def check(snap: dict, at: datetime | None = None, close: float | None = None, source: str | None = None, quote: str | None = None) -> dict:
     last = completed(at)
     closes, divs = yahoo("SPY", last - timedelta(days=420), last)
     gap = dividend_gap(divs, last)
@@ -384,16 +460,25 @@ def check(snap: dict, at: datetime | None = None, close: float | None = None, so
         mine = {"known": False, "why": f"Yahoo 还没有 {last} 的收盘"}
     else:
         mine = evaluate(total_return(closes, divs), last)
-    nav = nav_error = None
+    nav = nav_error = second = clash = None
     try:
         navs = {d: v for d, v in parse_nav(sheet(download("navhist-us-en-spy.xlsx"))).items() if d >= min(closes)}
-        navs = with_close(navs, closes, last, close)
+        if last not in navs and last in closes:       # with the NAV there, an extra price is neither needed nor recorded
+            second = second_close(last, close, source, quote)
+            try:
+                navs = with_close(navs, closes, last, second and second["price"])
+            except SystemExit as exc:                 # read by the tool: a conflict to report, not a reason to stop
+                if close is not None:
+                    raise
+                second, clash = None, str(exc)
         both = [d for d in navs if d in closes]
         far = [str(d) for d in both if abs(navs[d] / closes[d] - 1) > NAV_CLOSE]
         nav = evaluate(total_return(navs, {d: v for d, v in divs.items() if d in navs}), max(both)) if both else None
     except Exception as exc:
-        far, nav_error = [], f"{type(exc).__name__}"
+        far, nav_error, second = [], f"{type(exc).__name__}", None
     cmp = compare(mine, nav, snap, last)
+    if clash:
+        cmp = {**cmp, "why": [*cmp["why"], clash], "verdict": "待核" if cmp["verdict"] == "一致" else cmp["verdict"]}
     if gap:
         cmp = {"verdict": "待核", "why": [*cmp["why"], gap + "，复权序列还不能定稿"]}
     recent_far = [d for d in far if d >= str(last - timedelta(days=320))]
@@ -402,22 +487,15 @@ def check(snap: dict, at: datetime | None = None, close: float | None = None, so
         cmp["verdict"] = "待核" if cmp["verdict"] == "一致" else cmp["verdict"]
     sats = []
     for h in snap["holdings"]:
-        if h["core"]:
-            continue
-        try:
-            c, dv = yahoo(h["ticker"], date.fromisoformat(h["opened_on"]) - timedelta(days=7), last)
-            if last not in c:
-                raise ValueError(f"没有 {last} 的收盘")
-            sats.append(satellite(h, c, dv))
-        except Exception as exc:
-            sats.append({"ticker": h["ticker"], "error": f"待核：行情没有取到（{exc}）"})
+        if not h["core"]:
+            sats.append(recheck(h, last))
     ends = month_ends(closes, last, MONTHS) or []
     tr = total_return(closes, divs)
     return {"made": rec.ny_now().isoformat(timespec="seconds"), "session": str(last), "mine": mine, "nav": nav,
-            "nav_error": nav_error, "confirmed_close": {"price": close, "source": source} if close is not None else None, "compare": cmp, "satellites": sats, "scout": {k: snap.get(k) for k in ("made", "filter", "bar_next_month_end")},
+            "nav_error": nav_error, "confirmed_close": second, "compare": cmp, "satellites": sats, "scout": {k: snap.get(k) for k in ("made", "filter", "bar_next_month_end")},
             "month_ends": [{"date": str(d), "close": closes[d], "total_return": tr[d]} for d in ends],
             "dividends": {str(d): v for d, v in divs.items()},
-            "sources": ["Yahoo 未复权收盘与分红（yfinance）", SSGA + "navhist-us-en-spy.xlsx"],
+            "sources": ["Yahoo 未复权收盘与分红（yfinance）", SSGA + "navhist-us-en-spy.xlsx", *([second["source"]] if second else [])],
             "limits": "净值不是市场收盘价，只用来查异常；两条序列共用 Yahoo 的分红，分红错了两边会一起错"}
 
 
@@ -435,7 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--retarget", action="store_true", help="fix the target again from this net value and price")
     for x in (k, b):
         x.add_argument("--close", type=float, help="the latest session's close read outside Yahoo, while the NAV file lags")
-        x.add_argument("--source", help="the page it was read on")
+        x.add_argument("--source", help="the page it was read on; opened and checked")
+        x.add_argument("--quote", help="the page's own words with the day and the price")
     s = sub.add_parser("sell")
     s.add_argument("ticker")
     s.add_argument("--working", type=float, help="optional cross-check against the ledger")
@@ -448,13 +527,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"最新的 Scout 快照停在 {snap['session']}，应为 {completed()}：先重跑 analyst_due")
     if a.cmd == "sell":
         q = sell(snap, a.ticker, analyst_due.open_items(), a.working)
+        if q["shares"]:
+            why = confirmed(snap, a.ticker, completed())
+            q = {"shares": None, "why": f"触发待核，不给新增数量：{why}。提醒保留"} if why else q
+        q["Scout 记录持有"] = sum(h["remaining"] for h in snap["holdings"] if h["ticker"] == a.ticker.upper())
         print(json.dumps(q, ensure_ascii=False))
         return 0 if q["shares"] is not None else 2
-    if a.close is not None and not (a.source or "").startswith("http"):
-        raise SystemExit("--close 要带 --source <网址>")
-    r = check(snap, close=a.close, source=a.source)
+    r = check(snap, close=a.close, source=a.source, quote=a.quote)
     if a.cmd == "restore":
-        item = next((x for x in analyst_due.open_items() if x["key"].startswith("restore:")), None)
+        item = min((x for x in analyst_due.open_items() if x["key"].startswith("restore:")), key=lambda x: bool(x.get("ended")), default=None)
         q = restore(r["mine"], snap, retarget=a.retarget, net_value=a.net_value, cash=a.cash, working=a.working, item=item,
                     verdict=r["compare"]["verdict"],
                     price=(r["mine"].get("next") or {}).get("latest"),

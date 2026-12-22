@@ -37,6 +37,16 @@ BOOK_RANGE = (0.8, 1.0, 1.2, 1.5)     # a sensitivity, fixed here; not an estima
 MAX_AGE = 400
 
 
+NEGATIVE = r"(?:\(\s*\$?\s*|(?<![\w.,)])[-−–‑]\$?|(?<![\w.,)])\$[-−–‑])(?=\d)"
+UNCLEAR = r"[-−–‑]\s+\$?\s*\d"          # "income - 500": a minus or a dash
+
+
+def signed(text: str, mark: str = " 000000") -> str:
+    """Negative figures marked inside the number: the page comparison keeps letters and digits only and would lose the
+    sign, so -500 becomes 000000500, which is not the 500 of a quote that left the minus out."""
+    return re.sub(NEGATIVE, mark, text)
+
+
 def validate(d: dict, page: str | None, today: date) -> list[str]:
     from scout.jobs.analyst_source import status_of
 
@@ -61,8 +71,11 @@ def validate(d: dict, page: str | None, today: date) -> list[str]:
             bad.append(f"{k} 至少要 {n} 个有效数字")
             continue
         # (7,077) is a negative number in a filing; the sign is part of the figure
+        if re.search(UNCLEAR, f.get("quote", "")):
+            bad.append(f"{k} 的引文里有横线加空格再加数字，分不清是不是负号：换一段引文")
+            continue
         quoted = [float(x.replace(",", "")) * (-1 if neg else 1)
-                  for neg, x in re.findall(r"(\(?)\s*(\d[\d,]*(?:\.\d+)?)", f.get("quote", ""))]
+                  for neg, x in re.findall(r"(neg)?(\d[\d,]*(?:\.\d+)?)", signed(f.get("quote", ""), " neg"))]
         if k in POSITIVE and any(v < 0 for v in vals):
             bad.append(f"{k} 不应为负")
             continue
@@ -78,8 +91,8 @@ def validate(d: dict, page: str | None, today: date) -> list[str]:
             bad.append(f"{k} 的数字（含正负号）不在引文里")
         elif not parts and not in_order(vals, quoted):
             bad.append(f"{k} 的年份顺序与引文不同（应从最近年起）")
-        elif status_of(f["quote"], page)[0] != "verified":
-            bad.append(f"{k} 的引文在申报页面里找不到")
+        elif status_of(signed(f["quote"]), signed(page))[0] != "verified":
+            bad.append(f"{k} 的引文（含正负号）在申报页面里找不到")
     return bad
 
 
