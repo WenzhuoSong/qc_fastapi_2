@@ -253,19 +253,21 @@ def order_note(item: dict, working, at: datetime) -> tuple[dict | None, str | No
         return None, "成交和挂单未知：" + how
     if working is not None and (not math.isfinite(working) or working < 0 or abs(working - o["working"]) > 1e-9):
         return None, f"挂单数 {working:g} 与台账的 {o['working']:g} 不同或无效：" + how
-    noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY)
-    opening = datetime.combine(at.date(), time(9, 30), rec.NY)
-    if noted.date() != at.date() or (o["working"] and noted < opening <= at):
-        return None, f"券商记录停在 {noted:%m-%d %H:%M} 纽约，之后可能已成交：" + how
-    return o, None
+    from scout.jobs.analyst_due import stale
+
+    old = stale(o, at)
+    return (None, f"{old}：{how}") if old else (o, None)
 
 
 def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict, item, cash_net_of_orders=None,
-            at: datetime | None = None) -> dict:
+            at: datetime | None = None, retarget: bool = False) -> dict:
     """Whole SPY shares still to buy after a filter recovery, bounded by cash. Eligibility first (an open restore item,
-    both computations agreeing, known orders), the number last; None whenever one of them is missing."""
+    both computations agreeing, known orders), the number last; None whenever one of them is missing. Once shares are bought
+    or working, the target fixed at the first check stays (a moving price must not turn into buying the drift)."""
     if not item:
         return {"shares": None, "why": "没有未结的过滤恢复事项：仓位漂移或一直正常都不触发买回"}
+    if item.get("block"):
+        return {"shares": None, "why": f"{item['block']}；用户确认是没做完的买回后，用 analyst_due confirm-restore 记录"}
     if not mine.get("known") or not snap.get("filter"):
         return {"shares": None, "why": "过滤状态未知，不给买回数量"}
     if mine["off"] or snap["filter"]["off"]:
@@ -294,12 +296,21 @@ def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict,
     if cap is None:
         return {"shares": None, "why": "Scout 没有卫星上限设置，核心目标未知"}
     target = net_value - max(net_value * cap, snap["settings"].get("satellite_used") or 0)
-    gap = max(0.0, target - core * price)
+    t = item.get("target")
+    want, fixed = target / price, bool(t and (core or working) and not retarget)
+    if fixed:
+        if abs(net_value / t["net_value"] - 1) * t["shares"] >= 1:
+            return {"shares": None, "why": f"净值 {net_value:,.0f} 与核定目标时的 {t['net_value']:,.0f} 相差超过 1 股："
+                                           "核对哪个对，要改目标就加 --retarget"}
+        want, net_value = t["shares"], t["net_value"]
+    gap = max(0.0, (want - core) * price)
     free = cash if cash_net_of_orders or not working else max(0.0, cash - working * price)
-    by_gap, by_cash = math.floor(gap / price - working + 1e-9), math.floor(free / price)
+    by_gap, by_cash = math.floor(want - core - working + 1e-9), math.floor(free / price)
     n = max(0, min(by_gap, by_cash))
-    return {"shares": int(n), "target_usd": target, "gap_usd": gap, "by_gap": by_gap, "by_cash": by_cash, "price": price,
-            "limit": "现金" if by_cash < by_gap else "目标缺口", "why": "核对估算，按参考价取整股；开盘价会不同"}
+    setting = snap["settings"].get("account_size")
+    note = "" if setting and abs(net_value / setting - 1) * want < 1 else f"；Scout 设置的账户规模 {setting or '缺'} 与券商净值 {net_value:,.0f} 不同，以净值为准"
+    return {"shares": int(n), "target_shares": want, "net_value": net_value, "target_usd": want * price, "gap_usd": gap, "by_gap": by_gap, "by_cash": by_cash, "price": price,
+            "limit": "现金" if by_cash < by_gap else "目标缺口", "why": "核对估算，按参考价取整股；开盘价会不同" + note}
 
 
 def sell(snap: dict, ticker: str, items: list[dict], working: float | None = None, at: datetime | None = None) -> dict:
@@ -406,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--cash", type=float, help="USD available")
     b.add_argument("--working", type=float, help="shares in working SPY buy orders (0 = none, checked)")
     b.add_argument("--cash-net-of-orders", choices=["yes", "no"])
+    b.add_argument("--retarget", action="store_true", help="fix the target again from this net value and price")
     s = sub.add_parser("sell")
     s.add_argument("ticker")
     s.add_argument("--working", type=float, help="optional cross-check against the ledger")
@@ -423,10 +435,12 @@ def main(argv: list[str] | None = None) -> int:
     r = check(snap)
     if a.cmd == "restore":
         item = next((x for x in analyst_due.open_items() if x["key"].startswith("restore:")), None)
-        q = restore(r["mine"], snap, net_value=a.net_value, cash=a.cash, working=a.working, item=item,
+        q = restore(r["mine"], snap, retarget=a.retarget, net_value=a.net_value, cash=a.cash, working=a.working, item=item,
                     verdict=r["compare"]["verdict"],
                     price=(r["mine"].get("next") or {}).get("latest"),
                     cash_net_of_orders=None if a.cash_net_of_orders is None else a.cash_net_of_orders == "yes")
+        if q["shares"] is not None:
+            analyst_due.set_target(item["key"], q["target_shares"], q["net_value"], q["price"])
         r["restore"] = q
         print(json.dumps(q, ensure_ascii=False))
     out = rec.JOURNAL / "data" / f"spy_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"

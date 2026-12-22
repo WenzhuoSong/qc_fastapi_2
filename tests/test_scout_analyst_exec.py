@@ -27,7 +27,7 @@ def holding(tid=15, ticker="DE", core=False, remaining=10.0, **kw):
 def snap(holdings=(), rows=(), off=False, **mf):
     return {"made": "2026-12-22T09:00:00-05:00", "session": "2026-12-21", "holdings": list(holdings), "due": list(rows),
             "settings": {"account_size": 10000.0, "satellite_max_pct": 0.25, "satellite_used": 0.0},
-            "filter": {"off": off, "month_end": "2026-11-30", "since": "2026-04-30", "close": 100.0, "mean": 99.0, **mf},
+            "filter": {"off": off, "month_end": mf.get("since", "2026-11-30"), "since": "2026-04-30", "close": 100.0, "mean": 99.0, **mf},
             "bar_next_month_end": 100.0}
 
 
@@ -114,7 +114,14 @@ class DueTests(Journal):
         due.add_note(key, 70, 5, "用户：还挂 5 股")
         self.assertEqual(len(due.merge(full)), 1)
         due.add_note(key, 75, 0, "用户：全部成交")
+        self.assertIn("还没按券商净值核定", due.merge(full)[0]["review"])     # Scout's setting never closes it
+        due.set_target(key, 90.0, 12000.0, 100.0)
+        self.assertIn("还没到核定的目标", due.merge(full)[0]["review"])
+        due.set_target(key, 75.0, 10000.0, 100.0)
         self.assertEqual(due.merge(full), [])
+        gone = due.merge(snap(rows=[row], since="2026-12-21"))[0]              # the record disappears afterwards
+        self.assertIn("记录是否缺失", gone["block"])
+        self.assertIsNone(gone["order"])
 
     def test_a_settled_check_does_not_come_back_on_the_same_facts(self):
         s = snap([holding(13, "SPY", True)], [{"key": "reconcile:2026-12-21", "text": "核对", "remaining": None}])
@@ -395,6 +402,65 @@ class QuantityTests(Journal):
             self.assertIsNone(spy.sell(s, "DE", due.open_items(), bad, at=self.AT)["shares"])
         self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=ny(2026, 12, 22, 9, 31))["shares"])   # the open came since
         self.assertIsNone(spy.sell(snap([holding()]), "DE", [], at=self.AT)["shares"])
+
+    def test_the_order_of_updates_does_not_change_the_sale(self):
+        """Second audit 2026-12-22: Scout recorded 4 of 10 before the first broker note, and the tool said 0 instead of 4."""
+        key, six = "sell:15:2026-12-21", snap([holding(remaining=6.0)], [sale(remaining=6.0)])
+        seen_late = snap([holding(remaining=6.0)], [{**sale(remaining=6.0), "recorded": 4.0}])
+        for first, then in ((snap([holding()], [sale()]), six), (seen_late, seen_late)):
+            with self.subTest(late=first is seen_late):
+                due.log_path().unlink(missing_ok=True)
+                due.merge(first)
+                due.merge(then)
+                due.add_note(key, 4, 2, "用户：累计成交 4，挂 2")
+                self.assertEqual(due.uncovered(due.open_items()[0])["left"], 4)
+                self.assertEqual(spy.sell(then, "DE", due.open_items(), at=self.AT)["shares"], 4)
+                with self.assertRaises(SystemExit):
+                    due.add_note(key, 5, 6, "11 股，多于触发时的 10 股")
+
+    def test_the_reminder_goes_stale_with_the_calculator(self):
+        s = snap([holding()], [sale()])
+        due.merge(s)
+        due.add_note("sell:15:2026-12-21", 0, 10, "用户：开盘前全部挂单")
+        self.assertIn("不要重复下单", due.lines(due.open_items())[0])
+        self.at(ny(2026, 12, 22, 10, 0))
+        self.assertIn("订单状态待重新确认", due.lines(due.open_items())[0])
+        self.assertNotIn("余量都已挂单", due.lines(due.open_items())[0])
+        self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=ny(2026, 12, 22, 10, 0))["shares"])
+
+    def test_an_old_recovery_is_a_question_not_a_signal(self):
+        key, s = "restore:2026-04-30", snap()
+        s["due"] = execution.actions([], s["filter"], now=self.AT, settings=s["settings"])
+        s["due"] = [{"key": x["key"], "text": x["text"], "remaining": None} for x in s["due"]]
+        self.assertEqual([x["key"] for x in due.merge(s)], [key])
+        due.add_note(key, 0, 0, "用户：空仓无挂单")
+        due.merge(s)
+        self.assertIsNone(self.q(s, item=due.open_items()[0])["shares"])
+        line = due.lines(due.open_items())[0]
+        self.assertIn("不是新的买回信号", line)
+        self.assertNotIn("约 75 股", line)
+        due.confirm(key, "用户：4 月恢复后一直没买回")
+        due.merge(s)
+        self.assertEqual(self.q(s, item=due.open_items()[0])["shares"], 75)
+
+    def test_an_unfinished_restore_goes_on_after_the_next_month_end(self):
+        row = {"key": self.KEY, "text": "恢复", "remaining": None}
+        due.merge(snap(rows=[row], since="2026-12-21"))
+        later = snap(rows=[row], since="2026-12-21")
+        later["filter"]["month_end"] = "2027-01-29"
+        self.assertIsNone(due.merge(later)[0]["block"])
+
+    def test_the_target_is_fixed_once_buying_starts(self):
+        item = self.item(75, target={"shares": 75.0, "net_value": 10000.0, "price": 100.0})
+        r = self.q(item=item, net_value=12000.0)
+        self.assertIsNone(r["shares"])
+        self.assertIn("--retarget", r["why"])
+        self.assertEqual(self.q(item=item, net_value=12000.0, retarget=True)["shares"], 15)
+        self.assertEqual(self.q(item=item, price=80.0)["shares"], 0)           # a lower price does not buy the drift
+        before = {**item, "order": {**item["order"], "filled": 0}}
+        r = self.q(item=before, net_value=12000.0)
+        self.assertEqual((r["shares"], r["target_shares"]), (90, 90))          # nothing bought yet: recomputed
+        self.assertIn("以净值为准", r["why"])
 
     def test_all_filled_but_not_recorded_leaves_nothing_to_sell(self):
         s = snap([holding()], [sale()])

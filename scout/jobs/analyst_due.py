@@ -13,7 +13,9 @@ depend on the daily pack, news or valuation, so a failure there never delays a d
 session: seen once however often the check runs, closed only on evidence — Scout's record shows no shares left, or
 the rule itself changed. An item Scout stops listing while the shares are still held stays open, marked for review.
 `note` records what the user or the broker's own page says about orders: cumulative shares filled and shares working
-now (a cancel is working 0). A report, a push or a theoretical open price is never evidence of a fill.
+now (a cancel is working 0). Shares due are counted from what was held at the trigger (Scout's remaining plus the sells
+it recorded since), so it does not matter whether Scout or the note is updated first. A restore closes only against the
+target `analyst_spy restore` fixed from the broker's net value, never against Scout's account setting. A report, a push or a theoretical open price is never evidence of a fill.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import asyncio
 import json
 import math
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -62,12 +64,20 @@ def ledger() -> dict[str, dict]:
         k = e["key"]
         it = out.setdefault(k, {"key": k, "first_seen": e["ts"], "closed": None, "order": None})
         if e["op"] == "seen":
-            it.update({x: e.get(x) for x in ("ticker", "remaining", "text", "trade_id", "trigger")}, last_seen=e["ts"],
+            if it["closed"]:                          # a new round: old fills and the old target do not carry over
+                it.update(order=None, target=None, origin=None)
+            it.update({x: e.get(x) for x in ("ticker", "remaining", "text", "trade_id", "trigger", "block")}, last_seen=e["ts"],
                       closed=None, review=None)
+            if e.get("remaining") is not None:
+                it["origin"] = max(it.get("origin") or 0, e["remaining"] + (e.get("recorded") or 0))
+        elif e["op"] == "confirm":
+            it["block"] = None
+        elif e["op"] == "target":
+            it["target"] = {x: e.get(x) for x in ("shares", "net_value", "price", "ts")}
         elif e["op"] == "review":
             it["review"] = e["why"]
         elif e["op"] == "note":
-            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "remaining")}
+            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts")}
         elif e["op"] == "closed":
             it.update(closed=e["why"], settled=bool(e.get("settled")))
     return out
@@ -81,7 +91,6 @@ def closing(item: dict, snap: dict) -> str | None:
     """Why an item Scout no longer lists is settled, or None while the evidence is missing."""
     key, held = item["key"], {str(h["id"]): h for h in snap["holdings"]}
     mf = snap["filter"]
-    core = any(h["core"] for h in snap["holdings"])
     if key.startswith("sell:"):
         h = held.get(str(item["trade_id"]))
         if not h:
@@ -92,21 +101,30 @@ def closing(item: dict, snap: dict) -> str | None:
     if key.startswith("restore:"):
         if mf and mf["off"]:
             return "大盘过滤又转为避险"
-        return "核心仓已到目标（按 Scout 设置估算，差额不足 1 股）" if core and restore_complete(item, snap) else None
+        return "核心仓已到核定的目标股数（差额不足 1 股）" if restore_complete(item, snap) else None
     if key.startswith("filter:"):
         return "过滤状态已能读到" if mf else None
     return None                                       # reconcile: only an explicit note settles it
 
 
 def restore_complete(item: dict, snap: dict) -> bool:
-    """One share bought is not a completed restore: the core must stand within one share of its target, with no
-    order working."""
-    s, core = snap["settings"], [h for h in snap["holdings"] if h["core"]]
-    account, cap = s.get("account_size"), s.get("satellite_max_pct")
-    if not account or cap is None or any(not h.get("last_close") for h in core) or (item.get("order") or {}).get("working"):
+    """Within one share of the target fixed from the broker's net value, nothing working. Without that target it is
+    never complete by itself: Scout's account setting is not the broker's account (audit 2026-12-22)."""
+    target, o, core = item.get("target"), item.get("order"), [h for h in snap["holdings"] if h["core"]]
+    if not target or not o or o["working"] or any(h["ticker"] != "SPY" for h in core):
         return False
-    target = account - max(account * cap, s.get("satellite_used") or 0)
-    return target - sum(h["remaining"] * h["last_close"] for h in core) < min(h["last_close"] for h in core)
+    return target["shares"] - sum(h["remaining"] for h in core) < 1 - 1e-9
+
+
+def blocked(key: str, snap: dict, before: dict) -> str | None:
+    """Why an empty core is a question about the record, not a live restore signal. Only the latest month-end decision
+    can start a restore; one already open keeps going (it is not judged again)."""
+    since, mf = key.split(":", 1)[1], snap["filter"] or {}
+    if key in before or f"reconcile:{since}" in before:
+        return "这次恢复此前已处理或已有核心仓，现在 Scout 却没有核心持仓：先核对持仓记录是否缺失"
+    if since != str(mf.get("month_end")):
+        return f"过滤恢复是 {since} 的旧信号，最近的月末判定 {mf.get('month_end')} 没有新的恢复：先核对为什么没有核心仓"
+    return None
 
 
 def merge(snap: dict) -> list[dict]:
@@ -120,8 +138,11 @@ def merge(snap: dict) -> list[dict]:
                                                       or old and old.get("settled")):
                 continue                              # the restore item covers it, or it was checked and settled
             listed.add(a["key"])
-            if (not old or old["closed"] or old.get("review")
-                    or (old.get("remaining"), old.get("text")) != (a.get("remaining"), a["text"])):
+            if a["key"].startswith("restore:"):
+                a = {**a, "block": old.get("block") if old and not old["closed"] else blocked(a["key"], snap, before)}
+            if (not old or old["closed"] or old.get("review") or old.get("text") != a["text"]
+                    or old.get("remaining") != a.get("remaining")
+                    or a.get("remaining") is not None and a["remaining"] + (a.get("recorded") or 0) > old["origin"] + 1e-9):
                 append({"op": "seen", **a})
         for k, it in before.items():
             if k in listed or it["closed"]:
@@ -129,39 +150,57 @@ def merge(snap: dict) -> list[dict]:
             why = closing(it, snap)
             if why:
                 append({"op": "closed", "key": k, "why": why})
-            elif not it.get("review"):
-                append({"op": "review", "key": k, "why": "已有部分核心仓，买回还没到目标" if k.startswith("restore:")
-                        else "Scout 不再列出，但还没有成交或规则变化的证据"})
+                continue
+            why = "Scout 不再列出，但还没有成交或规则变化的证据"
+            if k.startswith("restore:"):
+                why = ("已有核心仓，买回还没到核定的目标" if it.get("target")
+                       else "已有核心仓，但目标股数还没按券商净值核定（analyst_spy restore）")
+            if it.get("review") != why:
+                append({"op": "review", "key": k, "why": why})
     return open_items()
 
 
 def uncovered(item: dict) -> dict:
-    """Shares still without an order: Scout's remaining shares, less fills Scout has not recorded yet, less working
-    orders. A fill recorded in Scout since the note is not deducted twice. `conflict` (then left is None) when Scout's
+    """Shares still without an order: what was held at the trigger, less cumulative fills, less working orders; the same
+    whichever of Scout and the note was updated first. `conflict` (then left is None) when Scout's
     record cannot follow from the note: the broker's page decides, not arithmetic."""
     rem, o = item.get("remaining"), item.get("order")
     if rem is None:
         return {"left": None, "working": (o or {}).get("working") or 0, "unrecorded": 0}
     if not o:
         return {"left": rem, "working": 0, "unrecorded": 0}
-    base = o["remaining"] if o.get("remaining") is not None else rem
+    base = item.get("origin") or rem
     recorded, filled = base - rem, o["filled"] or 0
-    if recorded < -1e-9 or recorded > filled + 1e-9:
+    if recorded > filled + 1e-9:
         return {"left": None, "working": o["working"] or 0, "unrecorded": None,
                 "conflict": f"Scout 余仓从 {base:g} 变为 {rem:g} 股，与记录的累计成交 {filled:g} 股对不上"}
     unrecorded = filled - recorded
     return {"left": max(0.0, rem - unrecorded - (o["working"] or 0)), "working": o["working"] or 0, "unrecorded": unrecorded}
 
 
+def stale(o: dict, at: datetime) -> str | None:
+    """A note carries a statement about orders only on its own day, and with orders working not across the open."""
+    noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY)
+    opening = datetime.combine(at.date(), time(9, 30), rec.NY)
+    if noted.date() != at.date() or (o["working"] and noted < opening <= at):
+        return f"券商记录停在 {noted:%m-%d %H:%M} 纽约，之后可能已成交"
+    return None
+
+
 def lines(items: list[dict]) -> list[str]:
     out = []
     for it in sorted(items, key=lambda x: (not x["key"].startswith("sell:"), x["first_seen"])):
         text = it.get("text") or f"⚠️ 待执行（有条件）：{it['key']}"
+        if it.get("block"):                           # no share estimate from a signal that is not live
+            text = f"⚠️ 待执行（有条件）：核对核心仓，不是新的买回信号。{it['block']}"
         u, o = uncovered(it), it.get("order")
+        old = stale(o, rec.ny_now()) if o else None
         if o:
             text += (f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股")
             if u.get("conflict"):
                 text += f"；{u['conflict']}：先看券商成交，更新记录前不给数量"
+            elif old and (u["working"] or u["left"] != 0):
+                text += f"；订单状态待重新确认：{old}，更新记录前不给数量"
             elif u["left"] is not None:
                 text += (f"；还有 {u['left']:g} 股没有挂单" if u["left"] else "；余量都已挂单，核对成交，不要重复下单" if u["working"]
                          else "；已报成交，Scout 还没记录，请补录卖出")
@@ -182,23 +221,40 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         it = ledger().get(key)
         if not it or it["closed"]:
             raise SystemExit(f"没有开着的事项 {key}；开着的：{'、'.join(x['key'] for x in open_items()) or '无'}")
-        rem, prev = it.get("remaining"), it.get("order")
+        base, prev = it.get("origin"), it.get("order")    # shares held at the trigger
         if prev and filled < prev["filled"]:
             raise SystemExit(f"累计成交不能变小：上次记录 {prev['filled']:g} 股")
-        base = prev["remaining"] if prev and prev.get("remaining") is not None else rem    # shares before any fill
         if base is not None and filled + working > base + 1e-9:
             raise SystemExit(f"成交加挂单 {filled + working:g} 股，超过应处理的 {base:g} 股：先核对是否重复下单")
         if settled and (working or key.startswith(("sell:", "filter:")) or key.startswith("restore:") and not it.get("review")):
             raise SystemExit("不能结清：还有挂单，或 Scout 还没有这笔成交（先补录；卖出以 Scout 持仓记录为准）")
-        append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip(), "remaining": base})
+        append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip()})
         if settled:
             append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
+
+
+def confirm(key: str, evidence: str) -> None:
+    """The user says a blocked restore is a buy-back that was never finished: it may carry a quantity again."""
+    if not evidence.strip():
+        raise SystemExit("--evidence：写明用户的确认原话和时间")
+    with rec.locked():
+        it = ledger().get(key)
+        if not it or it["closed"] or not it.get("block"):
+            raise SystemExit(f"{key} 不是需要确认的恢复事项")
+        append({"op": "confirm", "key": key, "evidence": evidence.strip()})
+
+
+def set_target(key: str, shares: float, net_value: float, price: float) -> None:
+    with rec.locked():
+        t = (ledger().get(key) or {}).get("target")
+        if not t or (t["shares"], t["net_value"]) != (shares, net_value):
+            append({"op": "target", "key": key, "shares": shares, "net_value": net_value, "price": price})
 
 
 # ── reading Scout ──
 
 async def snapshot() -> dict:
-    from scout import execution, market_filter, portfolio
+    from scout import db, execution, market_filter, portfolio
     from scout.levels import is_core
 
     held, mf, settings = (await portfolio.trades(open_only=True), await market_filter.current(), await portfolio.get_settings())
@@ -207,9 +263,11 @@ async def snapshot() -> dict:
     by_id = {str(t["id"]): t for t in held}
     for a in execution.actions(held, mf, settings=settings):
         tid = a["key"].split(":")[1] if a["key"].startswith("sell:") else None
-        t = by_id.get(tid)
+        t, day = by_id.get(tid), a["key"].rsplit(":", 1)[-1]
+        sells = await db.fetch_all("SELECT sold_on, shares FROM scout.trade_sells WHERE trade_id = :i", {"i": t["id"]}) if t else []
         due.append({"key": a["key"], "text": a["text"], "trade_id": tid, "ticker": t["ticker"] if t else "SPY",
-                    "trigger": a["key"].rsplit(":", 1)[-1], "remaining": portfolio.metrics(t)["remaining"] if t else None})
+                    "trigger": day, "remaining": portfolio.metrics(t)["remaining"] if t else None,
+                    "recorded": sum(x["shares"] for x in sells if str(x["sold_on"]) > day) if t else None})
     rows = []
     for t in held:
         m, pl = portfolio.metrics(t), t.get("plan") or {}
@@ -269,7 +327,14 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--working", type=float, required=True, help="shares in working orders now (0 after a cancel)")
     n.add_argument("--evidence", required=True)
     n.add_argument("--settled", action="store_true", help="close a reconcile or partly recorded restore item after checking")
+    c = sub.add_parser("confirm-restore", help="the user confirmed that an old restore was never finished")
+    c.add_argument("--key", required=True)
+    c.add_argument("--evidence", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "confirm-restore":
+        confirm(a.key, a.evidence)
+        show(open_items())
+        return 0
     if a.cmd == "last":
         return show_last()
     if a.cmd == "note":
