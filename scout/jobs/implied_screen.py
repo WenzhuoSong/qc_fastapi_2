@@ -30,6 +30,7 @@ from scout.valuation import CHECK, FRESH, as_of, shares, split_factor, versions 
 
 METRICS = ["revenue", "net_income", "operating_cash_flow", "equity"]
 SNAPSHOT_MAX_AGE_DAYS = 5
+PERIOD_DAYS = 2        # filers tag a quarter's start a day or two apart; of 23,807 quarters since 2020 only two differ by more
 
 
 def trailing_at(rows: dict, ends: list, back: int = 0) -> float | None:
@@ -41,6 +42,13 @@ def trailing_at(rows: dict, ends: list, back: int = 0) -> float | None:
 
 def consecutive(rows: list[dict]) -> bool:
     return all(abs((b["period_start"] - a["period_end"]).days) <= 1 for a, b in zip(rows, rows[1:]))
+
+
+def same_periods(rows: dict, income: dict) -> tuple[dict, set]:
+    """Cash flows measured over the same days as that quarter's net income, and the quarter ends where they are not: a longer
+    cash-flow period counts days twice over four quarters and makes the conversion look better (seventh audit 2026-12-22)."""
+    kept = {e: r for e, r in rows.items() if e in income and abs((r["period_start"] - income[e]["period_start"]).days) <= PERIOD_DAYS}
+    return kept, {e for e in rows if e in income} - kept.keys()
 
 
 async def share_inputs(tickers: list[str]):
@@ -170,6 +178,7 @@ async def main(base_rate: float) -> None:
         ni_hist = [trailing_at(by_end["net_income"], ends, 4 * y) for y in range(horizon + 1)]
         rev_hist = [trailing_at(by_end["revenue"], ends, 4 * y) for y in range(horizon + 1)]
         ni, rev = ni_hist[0], rev_hist[0]
+        by_end["operating_cash_flow"], misfit = same_periods(by_end["operating_cash_flow"], by_end["net_income"])
         ocf = trailing_at(by_end["operating_cash_flow"], ends)
         eq = {r["period_end"]: r["value"] for r in m["equity"] if not r["period_start"]}
         roes = []
@@ -192,7 +201,7 @@ async def main(base_rate: float) -> None:
                 if ni_hist[y] > 0 and (cash := trailing_at(by_end["operating_cash_flow"], ends, 4 * y)) is not None]
         conversion = statistics.median(conv) if len(conv) >= 3 else None
         if ocf is None or conversion is None:
-            excluded[t] = "insufficient_cash_conversion_history"
+            excluded[t] = "cash_flow_periods_do_not_match_income" if misfit & set(ends[-20:]) else "insufficient_cash_conversion_history"
             continue
         if not all(map(math.isfinite, conv)) or ocf <= 0 or conversion < 1:
             excluded[t] = "weak_cash_conversion"

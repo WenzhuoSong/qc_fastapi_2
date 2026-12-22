@@ -4,7 +4,7 @@
     .venv/bin/python -m scout.jobs.analyst_due last                       # Scout unreachable: the last known open items, no counts
     .venv/bin/python -m scout.jobs.analyst_due last --view                # only look at the local record
     .venv/bin/python -m scout.jobs.analyst_due note --key sell:15:2026-12-31 --filled 0 --working 2 \\
-        --evidence "用户 22:10 说已挂开盘单"
+        --observed 2026-12-31T22:10+08:00 --evidence "用户 22:10 说已挂开盘单"
 
 The first command reads Scout (read-only), prints the due lines and writes `journal/data/due_<time>.json`: due
 actions, holdings, settings, the filter state and bar (`analyst_spy` and `analyst_risk` start from it). It does not
@@ -28,15 +28,19 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import re
+import secrets
 import sys
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from scout.jobs import analyst_record as rec
 
 SGT = ZoneInfo("Asia/Singapore")
+READ_MINUTES = 60              # a share count needs Scout read this recently; rereading takes seconds
+ATTEMPT = "SCOUT_READ_ATTEMPT"
 
 
 def log_path() -> Path:
@@ -67,21 +71,41 @@ def read_path() -> Path:
     return rec.JOURNAL / "due_read.json"
 
 
-def mark_read(failed: str | None = None) -> None:
-    """How the last attempt to read Scout ended. Kept in a file because the calculators run as new processes: a snapshot
-    from before a failure is still on disk and looks like today's (sixth audit 2026-12-22)."""
-    now, last = rec.ny_now().isoformat(timespec="seconds"), None
+def read_state() -> dict:
     try:
-        last = json.loads(read_path().read_text(encoding="utf-8")).get("last_ok")
-    except (OSError, ValueError, AttributeError):
-        pass
+        r = json.loads(read_path().read_text(encoding="utf-8"))
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mark_read(failed: str | None = None, attempt: str | None = None) -> bool:
+    """How the last attempt to read Scout ended. Kept in a file because the calculators run as new processes: a snapshot
+    from before a failure is still on disk and looks like today's (sixth audit 2026-12-22). A numbered attempt speaks only
+    while it is the latest one, so a read that comes back late cannot cover a newer failure."""
+    now, old = rec.ny_now().isoformat(timespec="seconds"), read_state()
+    if attempt and old.get("attempt") != attempt:
+        return False
     read_path().parent.mkdir(parents=True, exist_ok=True)
-    rec.write_atomic(read_path(), json.dumps({"ok": not failed, "why": failed, "ts": now, "last_ok": last if failed else now}, ensure_ascii=False))
+    rec.write_atomic(read_path(), json.dumps({"ok": not failed, "why": failed, "ts": now, "attempt": attempt,
+                                              "last_ok": old.get("last_ok") if failed else now}, ensure_ascii=False))
+    return True
+
+
+def begin_read() -> str:
+    """Noted before anything can fail: a read that never finishes (preflight timeout, killed process) counts as failed
+    (seventh audit 2026-12-22). `prod_read` calls it before it touches the database."""
+    attempt = secrets.token_hex(6)
+    with rec.locked():
+        read_path().parent.mkdir(parents=True, exist_ok=True)
+        rec.write_atomic(read_path(), json.dumps({"ok": False, "why": "开始读取后没有完成", "ts": rec.ny_now().isoformat(timespec="seconds"),
+                                                  "attempt": attempt, "last_ok": read_state().get("last_ok")}, ensure_ascii=False))
+    return attempt
 
 
 def unread(at: datetime | None = None) -> str | None:
-    """Why Scout's record cannot carry a share count now: the last read failed, or there was none today. Only a successful
-    read (`merge`) lifts it; fresh prices do not."""
+    """Why Scout's record cannot carry a share count now: the last read failed or never finished, or it is an hour old. Only
+    a successful read (`merge`) lifts it; fresh prices do not."""
     if not read_path().exists():
         return "没有读取 Scout 的记录：先跑 analyst_due" if log_path().exists() else None
     try:
@@ -92,7 +116,10 @@ def unread(at: datetime | None = None) -> str | None:
     when = f"最后读到是 {last:%m-%d %H:%M} 纽约" if last else "从未读到过"
     if not ok:
         return f"最近一次没读到 Scout（{when}），余仓和信号可能已变：先重跑 analyst_due"
-    return None if last and last.date() == (at or rec.ny_now()).date() else f"今天还没读过 Scout（{when}）：先跑 analyst_due"
+    now = at or rec.ny_now()
+    if not last or last.date() != now.date():
+        return f"今天还没读过 Scout（{when}）：先跑 analyst_due"
+    return f"Scout 记录已超过 {READ_MINUTES} 分钟（{when}）：先重跑 analyst_due" if now - last > timedelta(minutes=READ_MINUTES) else None
 
 
 def ledger() -> dict[str, dict]:
@@ -103,7 +130,7 @@ def ledger() -> dict[str, dict]:
         it = out.setdefault(k, {"key": k, "first_seen": e["ts"], "closed": None, "order": None, "origin": None, "cores": [], "others": 0.0})
         if e["op"] == "seen":
             if it["closed"]:                          # a new round: old fills and the old target do not carry over
-                it.update(order=None, target=None, origin=None, check=None, cores=[], others=0.0)
+                it.update(order=None, target=None, origin=None, check=None, dispute=None, cores=[], others=0.0)
             it.update({x: e.get(x) for x in ("ticker", "remaining", "text", "trade_id", "trigger", "block", "doubt")}, last_seen=e["ts"],
                       closed=None, review=None, ended=None, core=None)
             if e.get("remaining") is not None:
@@ -119,7 +146,12 @@ def ledger() -> dict[str, dict]:
         elif e["op"] == "check":
             it["check"] = {"ok": not e.get("why"), "why": e.get("why"), "ts": e["ts"]}
         elif e["op"] == "note":
-            it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "behind")}
+            # `ts` is when the broker was seen, not when it was typed in: that decides how long the note counts
+            it["order"] = {**{x: e.get(x) for x in ("filled", "working", "evidence", "behind")}, "ts": e.get("observed") or e["ts"], "recorded": e["ts"]}
+            if it.get("dispute") and moment(it["order"]["ts"]) >= moment(it["dispute"]["ts"]):
+                it["dispute"] = None
+        elif e["op"] == "dispute":
+            it["dispute"] = {"why": e["why"], "ts": e["ts"]}
         elif e["op"] == "closed":
             it.update(closed=e["why"], settled=bool(e.get("settled")))
             for y in out.values():                    # an earlier signal's fills on the same lot are not this one's
@@ -137,6 +169,10 @@ def ledger() -> dict[str, dict]:
         if e.get("core") is not None:
             it["cores"] = [*it["cores"], e["core"]]
     return out
+
+
+def moment(ts: str) -> datetime:
+    return datetime.fromisoformat(ts).astimezone(rec.NY)
 
 
 def held_at_trigger(it: dict, row: dict) -> float:
@@ -226,6 +262,8 @@ def loose(it: dict) -> str | None:
         return None
     if not o:
         return None if sell and not it.get("remaining") else "没有券商记录：先看有没有这个信号留下的挂单或成交"
+    if it.get("dispute"):
+        return it["dispute"]["why"]
     if o["working"]:
         return f"台账还有 {o['working']:g} 股{'卖' if sell else '买'}单挂着：到券商核对，撤单或成交后更新记录"
     if sell and it.get("origin") is None and o["filled"]:
@@ -287,7 +325,7 @@ def unlisted(state: dict[str, dict], listed: set[str], snap: dict) -> list[dict]
     return rows
 
 
-def merge(snap: dict) -> list[dict]:
+def merge(snap: dict, attempt: str | None = None) -> list[dict]:
     """Bring the log up to this snapshot; returns the open items. Running it again on the same facts adds nothing."""
     with rec.locked():
         before = ledger()
@@ -311,7 +349,7 @@ def merge(snap: dict) -> list[dict]:
                 append(row)
             if not any(r["op"] == "closed" for r in rows):
                 break
-        mark_read()
+        mark_read(attempt=attempt)
     return open_items()
 
 
@@ -369,7 +407,7 @@ def after_fills(items: list[dict]) -> float | None:
     """The core position if every working order on record fills; None while any part of it is unknown."""
     core = [x for x in items if is_core_item(x)]
     sells, buys = [x for x in core if x["key"].startswith("sell:")], [x for x in core if x["key"].startswith("restore:")]
-    if unread() or any(not x.get("order") or x.get("doubt") or stale(x["order"], rec.ny_now()) for x in core) \
+    if unread() or any(not x.get("order") or x.get("doubt") or x.get("dispute") or stale(x["order"], rec.ny_now()) for x in core) \
             or any(mismatch(x) for x in buys if not x.get("ended")):
         return None
     n, lots = 0.0, {}
@@ -405,7 +443,7 @@ def decide(it: dict, items: list[dict], at: datetime | None = None) -> dict:
         return out("record", it["block"])
     if not sell and not it["key"].startswith("restore:"):
         return out("ok")
-    why = unread(at) or it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else mismatch(it))
+    why = unread(at) or (it.get("dispute") or {}).get("why") or it.get("doubt") or unsettled(it, items) or u.get("conflict") or (it.get("review") if sell else mismatch(it))
     if why:
         return out("hold", why)
     chk, at = it.get("check"), at or rec.ny_now()
@@ -464,7 +502,7 @@ def lines(items: list[dict]) -> list[str]:
         d, o = decide(it, items), it.get("order")
         text = headline(it, d)
         if o:
-            text += f"。订单（{'历史记录，' if stale(o, rec.ny_now()) else ''}{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
+            text += f"。订单（{'历史记录，' if stale(o, rec.ny_now()) else ''}{o['ts'][:16]} 纽约{'看到，' + o['recorded'][5:16].replace('T', ' ') + ' 补录' if (o.get('recorded') or o['ts'])[:16] != o['ts'][:16] else ''}，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股"
         if it.get("review") and not it["key"].startswith(("sell:", "restore:")):
             text += f"（{it['review']}，仍需核对）"
         if o and o["working"] and is_core_item(it):
@@ -473,16 +511,55 @@ def lines(items: list[dict]) -> list[str]:
     return out
 
 
+def seen_at(observed: str | None, evidence: str) -> datetime:
+    """When the broker's page was looked at. `now` only for a look just taken: evidence that names another time of day (in New
+    York or Singapore) is an older look written down late, and does not become fresh by being typed again."""
+    now = rec.ny_now().replace(microsecond=0)
+    if observed and observed != "now":
+        try:
+            t = datetime.fromisoformat(observed)
+        except ValueError:
+            raise SystemExit(f"--observed {observed} 不是时间：写成 2026-12-22T22:10+08:00，或 now")
+        if t.tzinfo is None:
+            raise SystemExit("--observed 要带时区：新加坡 +08:00，纽约冬令时 -05:00、夏令时 -04:00")
+        if t > now + timedelta(minutes=1):
+            raise SystemExit(f"--observed {observed} 在将来")
+        return t.astimezone(rec.NY)
+    said = [int(h) * 60 + int(m) for h, m in re.findall(r"(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)", evidence)]
+    clocks = [c.hour * 60 + c.minute for c in (now, now.astimezone(SGT))]
+    if said and not any(min(abs(a - b), 1440 - abs(a - b)) <= 10 for a in said for b in clocks):
+        raise SystemExit("依据里写的时间不是现在：用 --observed 写明看到券商页面的时间和时区，例如 2026-12-22T22:05+08:00")
+    return now
+
+
+def dispute(sell: bool, ticker: str, working: float | None) -> None:
+    """The user gives a number of working shares the ledger does not have. Which one is right is not known, so neither carries a
+    count, in any later command, until the broker is looked at again (seventh audit 2026-12-22: only that one call refused)."""
+    if working is None or not math.isfinite(working) or working < 0:
+        return
+    with rec.locked():
+        rows = [x for x in open_items() if x.get("order") and x["key"].startswith("sell:" if sell else "restore:")
+                and (not sell or x.get("ticker") == ticker.upper())]
+        noted = sum(x["order"]["working"] for x in rows)
+        if abs(noted - working) > 1e-9:
+            for x in rows:
+                append({"op": "dispute", "key": x["key"], "why": f"计算时给的挂单数 {working:g} 股与台账的 {noted:g} 股不同，还没核清：看一次券商，"
+                        "用 analyst_due note --observed now 记下"})
+
+
 def add_note(key: str, filled: float, working: float, evidence: str, settled: bool = False, correct: bool = False,
-             scout_behind: bool = False) -> None:
+             scout_behind: bool = False, observed: str | None = None) -> None:
     if not evidence.strip():
         raise SystemExit("--evidence：写明依据（用户原话和时间，或券商页面的时间）")
     if not all(math.isfinite(x) and x >= 0 for x in (filled, working)):
         raise SystemExit("股数须为有限的非负数")
+    seen = seen_at(observed, evidence)
     with rec.locked():
         it = ledger().get(key)
         if not it or it["closed"]:
             raise SystemExit(f"没有开着的事项 {key}；开着的：{'、'.join(x['key'] for x in open_items()) or '无'}")
+        if it.get("order") and seen < moment(it["order"]["ts"]):
+            raise SystemExit(f"台账里已有更晚的券商记录（{it['order']['ts'][:16]} 纽约）：{seen:%m-%d %H:%M} 看到的不能替换它")
         core = it.get("core") or 0.0
         if scout_behind and (not key.startswith("restore:") or filled <= core + SAME):
             raise SystemExit(f"--scout-behind 只用于买回，而且券商累计成交要多于 Scout 记录的 {core:g} 股")
@@ -494,7 +571,7 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         if settled and (working or not it.get("ended") and (key.startswith(("sell:", "filter:")) or key.startswith("restore:") and not it.get("review"))):
             raise SystemExit("不能结清：还有挂单，或 Scout 还没有这笔成交（先补录；卖出以 Scout 持仓记录为准）")
         append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip(),
-                **({"corrects": prev["filled"]} if correct and prev else {}), **({"behind": core} if scout_behind else {})})
+                "observed": seen.isoformat(timespec="seconds"), **({"corrects": prev["filled"]} if correct and prev else {}), **({"behind": core} if scout_behind else {})})
         if settled:
             append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
         elif it.get("ended") and not loose(ledger()[key]):
@@ -616,13 +693,17 @@ def show_last(view: bool = False) -> int:
 
 
 async def check() -> int:
+    attempt = os.environ.pop(ATTEMPT, None) or begin_read()
     try:
         snap = json.loads(json.dumps(await snapshot(), ensure_ascii=False, default=str))
     except Exception as exc:                          # the type only: a message may carry the database address
-        mark_read(type(exc).__name__)
+        mark_read(type(exc).__name__, attempt)
         return show_last()
+    if read_state().get("attempt") != attempt:
+        print("这次读取开始后又有一次更新的读取：这份结果不用，以更新的一次为准")
+        return 2
     path = save(snap)
-    show(merge(snap))
+    show(merge(snap, attempt))
     print(f"数据：{path}（Scout {snap['session']} 收盘）")
     return 0
 
@@ -636,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--filled", type=float, required=True, help="cumulative shares filled")
     n.add_argument("--working", type=float, required=True, help="shares in working orders now (0 after a cancel)")
     n.add_argument("--evidence", required=True)
+    n.add_argument("--observed", help="when the broker's page was looked at: ISO time with its zone, or now")
     n.add_argument("--settled", action="store_true", help="close a reconcile or partly recorded restore item after checking")
     n.add_argument("--scout-behind", action="store_true", help="restore: fills beyond Scout's record are confirmed, only not recorded there yet")
     n.add_argument("--correct", action="store_true", help="the last cumulative count was entered wrong; the evidence says why")
@@ -650,7 +732,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "last":
         return show_last(a.view)
     if a.cmd == "note":
-        add_note(a.key, a.filled, a.working, a.evidence, a.settled, a.correct, a.scout_behind)
+        if not a.observed:
+            raise SystemExit("要写 --observed：看到券商页面的时间（带时区，如 2026-12-22T22:05+08:00）；用户说刚刚看的才写 now，不知道就先问")
+        add_note(a.key, a.filled, a.working, a.evidence, a.settled, a.correct, a.scout_behind, a.observed)
         show(open_items())
         return 0
     return asyncio.run(check())

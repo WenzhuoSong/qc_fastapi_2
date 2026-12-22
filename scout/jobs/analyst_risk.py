@@ -80,7 +80,7 @@ def valuation_day(asof: str, session: str | None = None, basis: str | None = Non
     return str(day if is_us_equity_trading_day(day) else previous_us_equity_trading_day(day)), None
 
 
-def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> dict:
+def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None, lost: str | None = None) -> dict:
     account = snap["settings"].get("account_size")
     old = {h["ticker"]: h.get("last_date") for h in snap["holdings"] if h.get("last_close") and str(h.get("last_date")) != snap["session"]}
     missing = [h["ticker"] for h in snap["holdings"] if not h.get("last_close")] + list(old)      # an old price is no price today
@@ -108,7 +108,7 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
                       "已知合计": d["value"] + (inside or 0) + (b or 0)})
     cap = snap["settings"].get("satellite_max_pct")
     out = {"账户（用户设置的规模）": account, "核心": core, "卫星": sat, "缺价": missing, "价格过期": old, "个股": names,
-           "卫星剩余额度": account * cap - sat if account and cap is not None and not missing else None,
+           "卫星剩余额度": account * cap - sat if account and cap is not None and not missing and not lost else None,
            "B0 覆盖": f"{b0['asof']}，{len(b0['values'])} 只" if b0 else stale or "未提供：以下都不含 B0，不能当作全部资产"}
     if b0:
         out["B0 与 Scout 重复的个股"] = sorted(set(b0["values"]) & {t for t, d in direct.items() if not d["core"]})
@@ -127,6 +127,9 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
                       "最大来源": n["代码"]})
     out["压力情景"] = cases if not missing else []
     out["说明"] = "情景幅度是固定示例，不是规则或预测；没有假设止损按价成交" + ("；有持仓缺价或价格不是当天的，没有计入，不给组合情景" if missing else "")
+    if lost:                                          # a dated look back, not the room to buy into now
+        out["持仓状态"] = f"待核，以下是 {snap['made'][:16].replace('T', ' ')} 纽约的旧快照，只作历史查看：{lost}"
+        out["说明"] += "；没有读到最新持仓，不给卫星剩余额度，情景按旧快照计算"
     if held:
         out["说明"] += "；B0 按文件市值，除标普 500 ETF 外的 ETF 没有穿透，现金和挂单没有计入，缺 B0 净值所以不给合并占比"
     return out
@@ -144,18 +147,18 @@ def main(argv: list[str] | None = None) -> int:
     path, snap = got
     if snap["session"] != str(analyst_spy.completed()):
         raise SystemExit(f"最新的 Scout 快照停在 {snap['session']}，应为 {analyst_spy.completed()}：先重跑 analyst_due")
-    asof = weights = None
+    lost, asof, weights = analyst_due.unread(), None, None
     try:
         asof, weights = parse_holdings(analyst_spy.sheet(analyst_spy.download("holdings-daily-us-en-spy.xlsx")))
     except Exception as exc:
         print(f"SPY 成分没有取到（{type(exc).__name__}）：SPY 内重叠未知")
     r = {"made": rec.ny_now().isoformat(timespec="seconds"), "Scout 收盘": snap["session"], "SPY 成分日期": asof,
-         **exposure(snap, weights or None, load_b0(a.b0))}
+         **exposure(snap, weights or None, load_b0(a.b0), lost), "未了结事项": analyst_due.lines(analyst_due.open_items())}
     out = rec.JOURNAL / "data" / f"risk_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"
     rec.write_atomic(out, json.dumps(r, ensure_ascii=False, indent=1))
     print(json.dumps(r, ensure_ascii=False, indent=1))
     print(f"数据：{out}（来自 {path}）")
-    return 0
+    return 2 if lost else 0
 
 
 if __name__ == "__main__":

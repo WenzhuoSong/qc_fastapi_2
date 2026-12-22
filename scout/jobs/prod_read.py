@@ -46,6 +46,10 @@ def main(argv: list[str]) -> None:
         raise SystemExit("usage: python -m scout.jobs.prod_read <script.py> [args ...]")
     logging.basicConfig(level=logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)       # request URLs can carry tokens
+    if len(argv) == 1 and os.path.basename(argv[0]) == "analyst_due.py":    # a preflight that fails is a failed read of Scout
+        from scout.jobs import analyst_due
+
+        os.environ[analyst_due.ATTEMPT] = analyst_due.begin_read()
     lock_down()
     asyncio.run(check())
     sys.argv = argv

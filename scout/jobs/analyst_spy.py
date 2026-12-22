@@ -484,9 +484,14 @@ def with_close(navs: dict[date, float], closes: dict[date, float], last: date, c
     return {**navs, last: close}
 
 
+PLAIN = re.compile(r"(?:Price|Stock|Change|Total|Return|Historical|History|Data|Daily|Weekly|Monthly|Quarterly|Yearly|Annual|Months?|Years?|Days?|Download|"
+                   r"Export|CSV|USD|Real|Time|Delayed|Full|Chart|Watchlist|Alerts|Compare|Market|Open|Closed|ETF|SPY|\d+[DWMY]?)+")
+
+
 def other_ticker(gap: str) -> bool:
-    """Whether another symbol may stand between SPY's name and the numbers taken for its own; when in doubt, yes."""
-    return bool(re.search(r"(?!SPY\b|USD\b|ETF\b|CSV\b|EST\b|EDT\b)\b[A-Z]{2,5}\b", gap))
+    """Whether anything but the page's own labels stands between SPY's name and the numbers taken for its own. Known words
+    pass; one-letter symbols and company names look like nothing in particular, so whatever is unknown does not."""
+    return not all(PLAIN.fullmatch(w) for w in re.findall(r"\w+", gap))
 
 
 def page_close(page: str | None, day: date) -> float | None:
@@ -526,13 +531,19 @@ NOT_A_RECORD = (r"(?i)\b(expect\w*|forecast\w*|estimat\w*|project\w*|predict\w*|
                 r"would|could|will|may|might|should|\w+n't)\b|预计|预测|估计|预期|复权|并未|没有|若|如果")
 
 
-def quoted_close(page: str | None, quote: str, close: float, day: date) -> bool:
+def disagrees(page: str | None, day: date, close: float | None = None) -> str | None:
+    """A page whose header, history table and quoted price differ for one day is no source for any of them."""
+    seen = {x for x in (page_close(page, day), table_close(page, day), close) if x is not None}
+    return f"同一页面上 {day} 有不同的收盘价（{'、'.join(f'{x:.2f}' for x in sorted(seen))}）" if len(seen) > 1 else None
+
+
+def quoted_close(page: str | None, quote: str, close: float, day: date, one_page: bool = True) -> bool:
     """A price read by hand counts only in a form whose meaning is fixed: the quote header, the history table's Close column, or
     a plain sentence "SPY closed at 731.48 on Dec 21, 2026" and nothing else. Anything looser is refused, not interpreted:
     a list of forbidden words let an expected, an adjusted and a denied close through (fifth audit 2026-12-22)."""
     from scout.jobs.analyst_source import status_of
 
-    if not page or status_of(quote, page) != ("verified", "exact"):
+    if not page or status_of(quote, page) != ("verified", "exact") or (one_page and disagrees(page, day, close)):
         return False
     if page_close(quote, day) == close:
         return True
@@ -555,14 +566,16 @@ def second_close(day: date, close: float | None, source: str | None, quote: str 
 
     if close is None:
         page = asyncio.run(fetch(SECOND_CLOSE))
-        table, head = table_close(page, day), page_close(page, day)
-        price = None if table and head and table != head else table or head     # the page disagrees with itself: no source
+        price, clash = table_close(page, day) or page_close(page, day), disagrees(page, day)
+        if clash:
+            return {"price": None, "clash": clash, "source": SECOND_CLOSE, "day": str(day)}
         return {"price": price, "source": SECOND_CLOSE, "day": str(day)} if price else None
     if not re.match(r"https?://[\w-]+(\.[\w-]+)+/", source or "") or re.match(r"https?://([\w.-]+\.)?yahoo\.", source or "") or not quote:
         raise SystemExit("--close 要带 --source（Yahoo 以外的网址）和 --quote（页面原文：报价栏、历史表里那一天的一行，或「SPY closed at 价格 on 日期」这样的整句）")
-    if not quoted_close(asyncio.run(fetch(source)), quote, close, day):
+    page = asyncio.run(fetch(source))
+    if not quoted_close(page, quote, close, day, one_page=False):
         raise SystemExit(f"在 {source} 上没有核对到 {day} 收盘 {close:.2f} 的原文（只认报价栏、历史表的 Close 列，或已发生收盘的整句；预计、复权、否定、最高、盘后和别的代码都不算）：不作为第二来源")
-    return {"price": close, "source": source, "day": str(day), "quote": quote}
+    return {"price": close, "clash": disagrees(page, day, close), "source": source, "day": str(day), "quote": quote}
 
 
 def recheck(h: dict, last: date) -> dict:
@@ -592,7 +605,7 @@ def check(snap: dict, at: datetime | None = None, close: float | None = None, so
         navs = {d: v for d, v in parse_nav(sheet(download("navhist-us-en-spy.xlsx"))).items() if d >= min(closes)}
         if last in closes and (last not in navs or close is not None):    # with the NAV there, no page is asked for one
             second = second_close(last, close, source, quote)
-            clash = second and conflict(second["price"], closes, last)
+            clash = second and (second.get("clash") or conflict(second["price"], closes, last))
             try:                                      # a verified conflict is an outcome that reaches the ledger, whoever read the price
                 navs = navs if clash else with_close(navs, closes, last, second and second["price"])
             except SystemExit as exc:
@@ -652,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
     path, snap = got
     if snap["session"] != str(completed()):
         raise SystemExit(f"最新的 Scout 快照停在 {snap['session']}，应为 {completed()}：先重跑 analyst_due")
+    if a.cmd != "check":
+        analyst_due.dispute(a.cmd == "sell", a.ticker if a.cmd == "sell" else "SPY", a.working)
     if a.cmd == "sell":
         lots = [h for h in snap["holdings"] if h["ticker"] == a.ticker.upper()]
         core = any(h["core"] for h in lots)
