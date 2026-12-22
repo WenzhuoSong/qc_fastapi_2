@@ -49,6 +49,9 @@ sector and market, peers the same day, other events that day. Outcome: 与此解
 
 ## 3. What the market already believes — horizon-matched
 
+(The valuation pack and `valuation.md` set the floor for this step and §3a: own-history range, peers, scenarios,
+consensus revisions, timing evidence. What follows says how to read them against the horizon.)
+
 Use the evidence closest to the trade's horizon (the rule's window, e.g. 10–20 sessions) first: options-implied
 move to the window's end or the next event, the stock's own 1-week / 1-month normal range (`norms`), recent
 revisions and their direction, positioning (short interest). Long-horizon items (12-month mean target, valuation

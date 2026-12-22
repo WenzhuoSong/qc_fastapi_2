@@ -114,6 +114,11 @@ needed because it was first found outside.
 
 ## 5. Order and priority
 
+**Volume** (user's review 2026-12-21: about 30 minutes a day). A daily E shows at most 6 table rows and one 深评
+(the 先查 lead); everything else read goes into 范围 as counts and tickers. Themes count as one row. The weekly H
+turns the week into a **研究名单** (workflows.md), so a lead is seen again once with its entry condition instead of
+every day.
+
 No score. Order by how well the hypothesis is evidenced, freshness (this session first), then the value of the
 next check (could it change the verdict soon, before a dated event). Trapped signals (`references/opportunity.md`
 step 0) stay listed with the event in 机会假设与依据.
@@ -146,3 +151,32 @@ theme-<name>` (and the same `catalyst` `主题:<名称>`), never an extra row fo
 An outside discovery also needs, frozen at `judged_at`: the hypothesis, the observation window, the benchmark
 chosen in advance (sector ETF, else SPY) and the verification condition (`note`). Identify separately which
 condition tests the business and which tests price behaviour or whether an order could fill (opportunity §4).
+
+## 5. The 先查 lead is valued before it is ranked first (user's decision 2026-12-18)
+
+The first-ranked stock gets a valuation pack in this run (`scout.jobs.valuation`, valuation.md) and two lines in
+最值得先查的一项: `估值：` (history percentile, peers, scenario range, GAAP vs adjusted) and `时点：` (its move in
+sigmas and Scout's test of the matching rule). An event lead is an 事件 verdict: it never says the company is a
+good long-term holding. 值得深评 means "worth a full F", not "worth buying".
+
+## 6. Not only events: the valuation and industry angles every time (user's request 2026-12-17)
+
+The user's criticism: "你这些还是事件推动的结果". Event paths find what moved; they miss companies that are
+mispriced without news. Every general E therefore also runs, as discovery paths of their own:
+
+- **Valuation, top-down**: read the latest `implied_screen` from the top (inspect both 10y and 5y groups, unflagged first then robust gap within each group), at least
+  the first 30 rows; for each, the stock's own-history percentile (a `scout.jobs.valuation` pack for anything
+  kept) and why it is cheap. Drop rows whose gap comes from a growth base effect (P/E far above the market) or
+  a one-off profit, and say so. Recorded as `外部：估值筛选（implied_screen）前 30 名 ｜ <date> ｜ 新线索 N 条`
+  (analyst_check requires a valuation or industry line with 前 N).
+- **Industry**: Scout's sector board (lagging / de-rated groups, `get_sectors`) and clusters in the screen (several
+  companies of one industry cheap at once = an industry question, e.g. 2026-12-17: application software and
+  IT services de-rated on AI fears). A cluster becomes one theme row; the industry judgment (is the
+  de-rating permanent?) is the hypothesis, not any one company's event.
+- **Strategy view** (`get_strategy_view`) only with each screen's test status; rejected or untested screens are
+  named and not used.
+
+A stock that fell or rose ≥ 30 % in a year is explained from a primary source before any verdict
+(valuation.md §3). Cheapness is never a finding by itself: Scout's tests reject value + quality, large-cap factor
+rankings and sector rotation as trading rules, so these angles choose what to research, and the shadow record
+scores whether the research adds anything. The event and non-event leads compete for 先查 on evidence.

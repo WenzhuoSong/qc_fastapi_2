@@ -19,6 +19,24 @@
    VIX / dollar, name contradictions); flow calendar before stories (month / quarter end, expiry, index changes);
    memory cards and open falsifiers; the plan.
 
+A / B / C / E 先列执行，再查 `get_entry_watch`。入区、今天到期、报价不可用优先，最多在短版列两条。
+事件标记和同一信号是否已在 Scout 用过都要核。未入区写剩余时间，不得当作买入指令。
+盘中 Telegram 常规推送默认仅持仓，月末有单独预警。没有推送不能据此写「没有机会」。
+盘前、盘后不把收盘价当现价。单独列规则候选与打法票选，暂停新买时仅观察。
+完成率脚本已按实际日程统计（`analyst_tasks.PAUSED`：B 自 2026-12-21 停用；`WEEKLY`：E 改为每周）。日程再变时改这两处，不在笔记里解释。
+现价用 `.venv/bin/python -m scout.jobs.analyst_quotes <代码…>` 取，它存成可引用的文件；缺涨跌（如股指期货换月窗口）就写缺，不自己补算。标「过时」的报价不是当前价（盘前常见昨晚的盘后价），写「无当前报价」。
+候选入区只在运行时核对一次：B 停用期间，盘中短暂进入又离开买入区的情况可能错过，不得写成已持续监控。
+
+Before research, reconcile due actions against broker information available read-only. In C/H separate
+pre-open note timeliness (NY heading before 09:30), delivery receipt, missing execution and actual fills.
+H: after a fresh `analyst_due`, `.venv/bin/python -m scout.jobs.analyst_risk [--b0 <file the user supplied>]` gives exposure with
+SPY looked through (State Street holdings file), stress cases labelled 只含 Scout / Scout + B0; no B0 file or one from another date → say so, no combined case. B0's net value
+is unknown, so the combined loss is in dollars only; ETFs other than S&P 500 funds are not looked through.
+The weekend audit checks each satellite in Saturday's weekly snapshot. Include the Scout stress test
+(core −10%, satellites −20% together), missing prices, same-bet concentration and B0 overlap. State the
+coverage and account denominator. No order release or stop fill is assumed. Separate research invalidation
+from exit triggers. Show the remaining risk after an adverse gap when volatility or earnings make it material.
+
 Minimum layers by format: A 盘前 = 0 + 1 + 2; B 盘中 = 2 + 3 plus 0 for rule and order status;
 C 盘后 = 0–4; D 市场分析 = 3 + 4; H 周复盘 = 1 + 4. Add layers when the question calls for them.
 Keep these checks when a source fails and state the gap. A checks official sources for material scheduled events. D sets its
@@ -29,6 +47,9 @@ performance. For a formal event-adjusted return, estimate the baseline from a pr
 event window and benchmark.
 
 ## C 盘后 — full note `journal/YYYY-MM-DD.md`
+
+First `.venv/bin/python -m scout.jobs.analyst_tasks --days 5`: any missed scheduled output is the first line of
+下个交易日待办 (`⚠️ 定时任务漏跑：12-17 A 盘前（电脑休眠）`), so a missed run is seen the next morning.
 
 Sections: 下个交易日待办、今天市场怎么走、板块、最可能的解释、各方怎么看（named, each checked against the data）、和之前的联系
 （memory cards, open falsifiers）、对持仓的影响、本周重要事件（Scout's calendar, Singapore time）、明天验证什么. The chat
@@ -54,9 +75,10 @@ and [Gürkaynak, Sack and Swanson on policy decisions and paths](https://www.frb
 ## H 周复盘 — `journal/YYYY-MM-DD-weekly.md`
 
 Sections, in order: **执行**（signals executed on time / late / outstanding, rule breaks, judged by adherence not
-P&L）→ **本周市场**（the story from the daily notes, data vs forecasts）→ **板块** → **证伪记录**（预期 lines: hit
+P&L; and the analyst's own: `analyst_tasks --days 5` completion n / N, first-pass rate and rejection reasons from
+the hook stats）→ **本周市场**（the story from the daily notes, data vs forecasts）→ **板块** → **证伪记录**（预期 lines: hit
 rate with n, counting only lines typed 预期 with a threshold and deadline written in advance; 解释 lines listed by
-outcome, never counted as hits; untyped lines before 2026-12-16 listed, not counted）→ **影子记录**（matched comparisons below, with coverage）→ **配置**（drift
+outcome, never counted as hits; untyped lines before 2026-12-16 listed, not counted）→ **影子记录**（matched comparisons below, with coverage）→ **研究名单**（at most 5 stocks from the week's 值得深评 / 支持 rows still open: valuation verdict and its deciding angle, `入场条件` and whether met at Friday's close with the price that meets it, the next dated test, plan status; a holding the research weakened is listed with `不加仓` — research never triggers a sell）→ **配置**（drift
 from 75 / 25, distance to the filter bar, volatility regime）→ **下周日历**.
 
 For rule signals, use the same eligible cohort, including no-fills, identified by ticker, original rule and

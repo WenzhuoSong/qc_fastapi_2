@@ -1,12 +1,18 @@
 # Tool notes (temporary workarounds — remove each once the development session fixes it)
 
-- `analyst.py tool …` writes `journal/data/tool_<date>.json`, so each call overwrites the last: copy the file
-  before the next call. (Fix requested: name the file after the tool.)
+- `analyst.py tool …` 保存为 `journal/data/tool_<工具名>_<日期>_<时分秒>_<微秒>.json`。其余包同时保留每日别名和带时间戳的快照。
+  引用命令实际打印的快照路径，核对其中的 made 和行情时间。旧笔记只能作线索。
+- `analyst.py tool get_entry_watch` 和 daily 中的同名字段核对前向记录与机会卡的候选区。
+  开市用 Yahoo 五分钟线，拒绝盘前、跨日、未来或超过 15 分钟的报价。休市只读上次收盘，开盘重查。
+  阶段、入区、剩余日、事件标记分别展示。回测和前向样本只作研究，仍须按 G 检查适用性与账户。
 - `get_watchlist` intraday alerts show empty content (Scout bug); `get_prediction_markets` has the odds behind
   `pm_move` alerts.
 - Not used: intraday internals (TICK, TRIN, NYSE advance / decline): Scout has no such data and has not tested them.
 - IBKR conids (resolve with `search_contracts` when missing): SPY 756733, QQQ 320227571, IWM 9579970,
   RSP 319359375, TLT 15547841, SHY 15547851, VIX 13455763@CBOE, VIX3M 47511905@CBOE.
+
+- 执行与复算（`spy-management.md`）：`analyst_due`（待办账本）、`analyst_runs`（开始 / 续跑 / 完成记录，`journal/task_runs.jsonl`）、
+  `analyst_spy`（过滤器与止损复算、股数）、`analyst_quotes`（现价存档）、`analyst_risk`（敞口与压力情景）、`analyst_parts`（含金融子公司的拆分）。
 
 ## Outside-data rule check (stocks not in Scout's universe)
 
@@ -46,13 +52,17 @@ Rank separately by 44 consecutive quarters (10-year CAGR) or 24 (5-year CAGR fal
 gap across earnings and rate scenarios. Require positive latest TTM OCF, a median OCF/net income of at least 1
 across at least three of the last five aligned annual observations, positive prior TTM profit, profit growth
 below 50% YoY (a spike flag, not proof of a one-off), and revenue CAGR of at least 3% over the matching horizon.
+Only the latest completed US session qualifies. Show `expected_session`, exclusions, and `review_flags`.
+Flags cover missing history or weak current cash conversion, profit CAGR exceeding revenue CAGR by over 5 pp,
+nonpositive gaps, and loss of the gap or no solution with ROE fading to min(current median, 15%). The fade
+is a sensitivity, never a forecast. Read the 5-year fallback even if 10-year rows fill the first page.
 Report coverage by horizon and independently verify top rows, including split and share-class basis.
 
 `scout/jobs/analyst_check.py <A–H|W> <note> [--section HH:MM]` checks the note's last `## HH:MM（纽约）…` section (or
 the one named) against the format's required steps: labels in order; E table columns, row keys (ticker or
 `theme-…`), a formal research label per row (negations such as 不支持 are not labels), 市场 / 新闻 / 产业 / 判断 per
 candidate, §3a on 深评 rows, the valuation path, the 先查 lines, this run's shadow rows (a theme by `theme_key`);
-F's dated horizon; G's nine lines (one per line, each marked), verdict-consistent marks, for 符合计划 no pending
+F's dated horizon; G core trades and satellite sells use trade-check.md's execution fields, G stock buys use nine lines (one per line, each marked), verdict-consistent marks, for 符合计划 no pending
 plan parameter (broker cash / holdings may be pending), shares and a stop price; C: this run's new falsifiers, all
 cited in 明天验证什么; B's no-change line only after a full B section. For every format but B, the run binding:
 「记忆：」 with a recall pack and its `run_id`; the pack unaltered (body sha256, and every header field — keys,
@@ -109,3 +119,22 @@ unfinished run of the session owed; refused once the session is stamped, or if t
 [--origin --main-reason --scout-signal --catalyst --trap --window --benchmark --note --field col=val]` (date,
 judged_at and run_id are written by the tool in New York time; overriding them is refused). One file
 lock, atomic replace, every write logged with its run.
+
+## Valuation pack and task status (2026-12-18)
+
+- `scout/jobs/valuation.py TICKER --peers A,B,C [--run ID] [--scenario JSON] [--price P]`: own-history P/E and P/S
+  at fiscal year ends (SEC XBRL as filed, split-adjusted Yahoo closes, percentile of today), peers' multiples and
+  margins (Yahoo snapshot, medians), consensus estimates and revisions, a forward cross-check (next-year consensus
+  EPS × own median / peer forward P/E, with the GAAP-vs-adjusted gap flagged above 1.5×), bear / base / bull
+  five-year scenarios with a margin × exit P/E grid, timing (moves in own sigmas, 52-week range, averages, the
+  stock's own history after similar moves, the Scout knowledge entries on chasing moves), long-run CAGR and
+  margins. With `--run` the pack is logged (op `valuation`, sha256); analyst_check requires a pack for the F / G
+  stock and E's 先查 lead, from this run, cited by path and unaltered.
+- `implied_expectations` now merges XBRL concepts in priority order (a company that switched revenue tags, e.g.
+  JBL to RevenueFromContract… after 2018, no longer reads a series that stopped years ago).
+- `scout/jobs/analyst_tasks.py [--days N]`: read-only; per New York trading day since 2026-12-16 whether A, B, C,
+  W and E produced their outputs, H and F on their weekends, and the Stop hook's outcomes. C and H start with it.
+- analyst_check (F / G / E-lead): valuation pack of this run cited; F: 历史区间 / 同行 / 情景 in 估值与市场预期 and
+  `期限类型：长期|事件`; G / E: `估值：` and `时点：` lines; all three: `**专业复核**` with 估值三角 / 期限一致 / 时点证据 /
+  最强反方 / 口径一致 each marked ✅ or ⚠️.
+

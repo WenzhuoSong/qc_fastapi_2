@@ -2,7 +2,7 @@
 name: scout-analyst
 description: >-
   用 Scout 做股票盘前、盘中、收盘复盘、周复盘、机会筛选和个股分析。
-  也适用于「我想买 / 卖 X」「X 能买吗」、买卖计划核对、交易执行记录复盘，
+  也适用于「我想买 / 卖 X」「X 能买吗」、买卖计划核对、交易执行记录复盘、SPY 月末过滤、到期卖出和恢复买回，
   以及预注册或检验股票交易策略。
 ---
 
@@ -20,10 +20,27 @@ evidence goes.
 - Rules in force: **market filter** (SPY month-end close vs the mean of the last 10 month-ends; off = no new buys,
   core SPY to cash at the next open); **20 % trailing stop** on satellite (close below 80 % of the highest close
   since the buy → sell all at the next open); satellite cap; risk per trade from settings.
+- **Stock lifecycle** (user's plan 2026-12-21, corrected 2026-12-22, `references/lifecycle.md`): SPY moves only by
+  the filter; satellite stocks are picked on fundamentals, valuation and technicals. The only exit in force is the
+  20 % trailing stop. Thesis-card exits (realised, unlikely, beyond take-profit) only ask for a review until the user
+  enables them. The user's own written price lines are not used. **No analyst assumption becomes a rule or a
+  number in a card: values come from the valuation pack's defaults, or from a cited source; unsure → search.**
 - About 30 minutes a day; prefers smaller drawdowns; **execution is the weak point**, so due actions come first.
 - Strategy tiers are read live from 研究 → 我的规则 (`get_my_rules`), never from memory.
 - **Never write account size, cash, holdings, stops, rule lines or zones from memory or from this file.** Read
   them each time (`daily` pack, `get_holdings`, `get_my_rules`, `check_trade_idea`) and state the data time.
+
+## 执行优先（所有格式）
+
+先跑 `scout/jobs/analyst_due.py`（prod_read；读不到用 `analyst_due last`，写「执行状态未知」，不写「无」），再跑
+`analyst_spy check` 独立复算过滤器和止损，然后才做研究（`references/spy-management.md`：未结待办、复算、股数、开盘单时限）。
+有待办立即发一行进度提醒，随后补数据核对、笔记和完整回答。`get_todo`、`get_my_rules`、`get_holdings` 用作补充核对。
+定时的 A / C 先用 `analyst_runs start` 判断该跑、续跑还是跳过；笔记存在不等于已完成。
+最终回答与笔记均保留首行提醒（笔记放在本次标题后），多项逐一列明。研究、回忆、估值失败不能取消提醒。
+A / B / C / E 另查 `get_entry_watch`，把规则入区复核和每日候选分开，见 workflows.md。
+三处冲突、行情未定稿、时间不一致或券商状态缺失时，区分信号确定性与成交确定性。
+确认触发但成交未知仍是待执行，触发本身存疑才标「有条件」。先查原订单，禁止推测成交或重复下单。
+核心买卖、卫星卖出按 `references/trade-check.md` 的执行核对分支，优先于下文个股买入格式和估值要求。
 
 ## Data (read-only, allowed without asking)
 
@@ -58,8 +75,12 @@ The user's question decides the format, not what the data happens to contain. Pi
 A question that matches two rows takes the format of **the result the user asks for**; the time words only decide
 which data snapshot to use. 盘前有哪些机会 → E (pre-market prices); 盘中 DIS 怎么样 → F (intraday prices); 盘中原信号已触发，
 再买 DIS 符合计划吗 → G. A only for 盘前 / 盘前简报 asked on its own, B only for 盘中 / 现在怎么样 on its own.
+For a satellite holding or a stock buy / sell also open `references/lifecycle.md` (gates, card; the 20 % stop is the only exit that sells).
 For A–D and H use `references/workflows.md`. For company research (F), including a holding review or a stock
-with no signal, use the research-depth guidance in `references/opportunity.md`.
+with no signal, use the research-depth guidance in `references/opportunity.md`. **Every stock verdict (F, G's
+机会本身, E's 先查 lead, a hold-vs-switch comparison) stands on `references/valuation.md`**: a tool-made valuation
+pack, the valuation triangle, a declared horizon type, timing evidence, and the 专业复核 list. "继续持有还是换" is F on
+the holdings plus the candidate, in valuation.md §5's table (G only for the buy itself).
 
 Other relevant facts go **inside** the chosen format as one line, never as a second structure (e.g. F on DIS
 while Scout has a DIS signal: one line "Scout 信号：… 状态 …" in 关键驱动, no plan table). **One exception, always:
@@ -121,13 +142,17 @@ actions are state there (`Scout 策略记录 MM-DD 成交`; `你的账户未买`
 plan status; a Scout signal outside its zone that was already analysed gets one line only when its state changed.
 No candidate passes step 3 of `references/discovery.md` → 候选表：无, saying which paths were searched.
 
-**F 个股** — **判断与观察期限** → **关键驱动**（经营变量，或事件及解释力）→ **估值与市场预期**（匹配观察期限）→
-**最大反方证据** → **什么会改变判断**（指标、方向或阈值、观察日）. Use `references/opportunity.md` §§2–3a and
-test material claims from Scout when available.
+**F 个股** — **判断与观察期限**（`期限类型：长期 / 事件` + 截止日）→ **关键驱动**（经营变量，或事件及解释力）→
+**估值与市场预期**（历史区间、同行、情景，from the valuation pack, cited by path）→ **最大反方证据** →
+**什么会改变判断**（指标、方向或阈值、观察日）→ **专业复核**. Use `references/opportunity.md` §§2–3a and
+`references/valuation.md`, and test material claims from Scout when available. The reply's short version carries
+the valuation verdict (偏低 / 合理 / 偏高 / 无法判断) with its deciding angle.
 
 **G 计划核对** — **判定**（符合计划 / 不符合计划 / 计划未覆盖 / **数据不足，暂无法判定**）→ **检查表**（each line ✅ / ❌ / ⚠️ / ❔待确认 with the
 number and its data time）→ **仓位与止损** → **机会本身**（the independent analysis, `references/opportunity.md`, in its
-short form: verdict, one reason, 额外依据 有/无, 窗口内事件 date or 无; readable without F）→ **下单前清单**（only if the user goes ahead, `references/trade-check.md`）.
+short form: verdict, one reason, 额外依据 有/无, 窗口内事件 date or 无, then `估值：` and `时点：` lines from the
+valuation pack — 时点 names Scout's test of the matching rule, valuation.md §4; readable without F）→ **专业复核** →
+**下单前清单**（only if the user goes ahead, `references/trade-check.md`）.
 "X 回到买入区了吗" is G reduced to: price, zone, window left, data time.
 
 **Verdict.** First name the signal that applies to *this* buy: a live Scout signal on the stock whose window is
@@ -252,7 +277,8 @@ Every answer in a format A–H goes through these steps, in this order; none is 
 looks small:
 
 1. **Route**: name the format (Step 1) and open its reference file now (`workflows.md` for A–D and H,
-   `discovery.md` for E, `opportunity.md` for F and G's 机会本身, `trade-check.md` for G).
+   `discovery.md` for E, `opportunity.md` and `valuation.md` for F, G's 机会本身 and E's 先查 lead,
+   `trade-check.md` for G).
 2. **Scope**: fix the objects first — `market` for A, C, D, H; the stock for F and G (for a holdings review, the
    holdings list from `get_holdings`); for E, run the discovery paths and build the candidate list (keys only, no
    judgement yet). An E table row starts with its key: a ticker, or `theme-<name>（…）` for a theme.
@@ -265,9 +291,16 @@ looks small:
    For a stock also read Scout's own history in `analyst.py ticker X` (ledger judgments and scores, rule signals,
    events, trades). **Against anchoring**: write down the frozen hypotheses and their weakening conditions first,
    look at today's evidence on its own, then compare.
-4. **Gather**: every data step that format lists (E: Scout + EDGAR + `implied_screen` paths; F / deep E rows:
-   §3a with `implied_expectations`; G: `check_trade_idea`). A step that failed is retried once, then written as
-   待确认 with what was tried.
+4. **Gather — and verify, never assume** (user's decision 2026-12-22, `references/citations.md`): anything you are
+   unsure of is searched at the primary source and registered with `scout.jobs.analyst_source add` before it is
+   written; every number in a decision section carries `[数据:…]`, `[来源:S<n>]`, `[推算:… ← …]` or
+   `[假设:…，默认:…]` (an assumption never carries an action). F and G end with an independent verifier agent
+   (`analyst_verify claims` → fresh Agent → `analyst_verify record`); the checker blocks without it.
+   Then every data step that format lists (E: Scout + EDGAR + `implied_screen` paths; F / deep E rows:
+   §3a with `implied_expectations`; G: `check_trade_idea`). **F, G satellite buys and E's 先查 lead: `.venv/bin/python -m
+   scout.jobs.valuation <T> --peers A,B,C --run <run_id>`** (valuation.md §1; peers named with a reason). C and H
+   start with `.venv/bin/python -m scout.jobs.analyst_tasks` (missed scheduled runs go first in 下个交易日待办 /
+   执行). A step that failed is retried once, then written as 待确认 with what was tried.
 5. **Write the note first**, as its own `## HH:MM（纽约）…` section, with the format's exact labels — the E table and
    per-candidate blocks go into the note — plus:
    - `记忆：<recall path>；run_id：<run_id>；<what changed against before>`;
@@ -277,11 +310,13 @@ looks small:
      「本次没有新证据：查了 …」, never left blank;
    - the records through `analyst_record --run <run_id>` (shadow rows, falsifiers, the watch-file timeline lines).
    G: the plan verdict and the execution facts are separate — broker cash and open orders 待确认 never turn
-   符合计划 into 数据不足. Under 仓位与止损 write separate fields: `计划仓位上限：N 股（由 … 决定）`,
+   符合计划 into 数据不足. For satellite stock buys only, under 仓位与止损 write separate fields: `计划仓位上限：N 股（由 … 决定）`,
    `系统止损价：$P`, `止损距离：x %`, `实际可下单股数：待确认（需美元可用现金 ≥ $X）` — the 系统止损价 field is
    exactly one positive price with its currency (no 待确认, no second, different stop).
    B: 「规则状态与上次（纽约 HH:MM）相同」 only after a full B section at that time with no 待确认 in its rule and
    order state.
+   F / G satellite stock buys / E: the `**专业复核**` block (valuation.md §6), five lines each ✅ or ⚠️ with a reason, written last,
+   after rereading the note against the list; a ⚠️ that could change the verdict goes into the reply's short version.
 6. **Check**: `.venv/bin/python -m scout.jobs.analyst_check <A–H> <note> [--section "HH:MM"]`. Fix every ❌ and
    rerun. A step that truly cannot be done stays ❌ and is named in the answer as `未做（<step name as printed>：原因）`;
    the data-time line, sources and anything under 记忆 can never be excused, and an empty reason excuses nothing.
