@@ -69,7 +69,7 @@ def ledger() -> dict[str, dict]:
         elif e["op"] == "note":
             it["order"] = {x: e.get(x) for x in ("filled", "working", "evidence", "ts", "remaining")}
         elif e["op"] == "closed":
-            it["closed"] = e["why"]
+            it.update(closed=e["why"], settled=bool(e.get("settled")))
     return out
 
 
@@ -90,10 +90,23 @@ def closing(item: dict, snap: dict) -> str | None:
             return "大盘过滤已恢复正常，核心仓不再需要转现金"
         return None
     if key.startswith("restore:"):
-        return "Scout 记录里已有核心持仓" if core else "大盘过滤又转为避险" if mf and mf["off"] else None
+        if mf and mf["off"]:
+            return "大盘过滤又转为避险"
+        return "核心仓已到目标（按 Scout 设置估算，差额不足 1 股）" if core and restore_complete(item, snap) else None
     if key.startswith("filter:"):
         return "过滤状态已能读到" if mf else None
     return None                                       # reconcile: only an explicit note settles it
+
+
+def restore_complete(item: dict, snap: dict) -> bool:
+    """One share bought is not a completed restore: the core must stand within one share of its target, with no
+    order working."""
+    s, core = snap["settings"], [h for h in snap["holdings"] if h["core"]]
+    account, cap = s.get("account_size"), s.get("satellite_max_pct")
+    if not account or cap is None or any(not h.get("last_close") for h in core) or (item.get("order") or {}).get("working"):
+        return False
+    target = account - max(account * cap, s.get("satellite_used") or 0)
+    return target - sum(h["remaining"] * h["last_close"] for h in core) < min(h["last_close"] for h in core)
 
 
 def merge(snap: dict) -> list[dict]:
@@ -102,8 +115,11 @@ def merge(snap: dict) -> list[dict]:
         before = ledger()
         listed = set()
         for a in snap["due"]:
-            listed.add(a["key"])
             old = before.get(a["key"])
+            if a["key"].startswith("reconcile:") and (a["key"].replace("reconcile:", "restore:") in before
+                                                      or old and old.get("settled")):
+                continue                              # the restore item covers it, or it was checked and settled
+            listed.add(a["key"])
             if (not old or old["closed"] or old.get("review")
                     or (old.get("remaining"), old.get("text")) != (a.get("remaining"), a["text"])):
                 append({"op": "seen", **a})
@@ -114,20 +130,26 @@ def merge(snap: dict) -> list[dict]:
             if why:
                 append({"op": "closed", "key": k, "why": why})
             elif not it.get("review"):
-                append({"op": "review", "key": k, "why": "Scout 不再列出，但还没有成交或规则变化的证据"})
+                append({"op": "review", "key": k, "why": "已有部分核心仓，买回还没到目标" if k.startswith("restore:")
+                        else "Scout 不再列出，但还没有成交或规则变化的证据"})
     return open_items()
 
 
 def uncovered(item: dict) -> dict:
     """Shares still without an order: Scout's remaining shares, less fills Scout has not recorded yet, less working
-    orders. A fill recorded in Scout since the note is not deducted twice."""
+    orders. A fill recorded in Scout since the note is not deducted twice. `conflict` (then left is None) when Scout's
+    record cannot follow from the note: the broker's page decides, not arithmetic."""
     rem, o = item.get("remaining"), item.get("order")
     if rem is None:
         return {"left": None, "working": (o or {}).get("working") or 0, "unrecorded": 0}
     if not o:
         return {"left": rem, "working": 0, "unrecorded": 0}
-    recorded = max(0.0, (o.get("remaining") or rem) - rem)
-    unrecorded = max(0.0, (o["filled"] or 0) - recorded)
+    base = o["remaining"] if o.get("remaining") is not None else rem
+    recorded, filled = base - rem, o["filled"] or 0
+    if recorded < -1e-9 or recorded > filled + 1e-9:
+        return {"left": None, "working": o["working"] or 0, "unrecorded": None,
+                "conflict": f"Scout 余仓从 {base:g} 变为 {rem:g} 股，与记录的累计成交 {filled:g} 股对不上"}
+    unrecorded = filled - recorded
     return {"left": max(0.0, rem - unrecorded - (o["working"] or 0)), "working": o["working"] or 0, "unrecorded": unrecorded}
 
 
@@ -138,7 +160,9 @@ def lines(items: list[dict]) -> list[str]:
         u, o = uncovered(it), it.get("order")
         if o:
             text += (f"。订单（{o['ts'][:16]} 纽约，依据：{o['evidence']}）：累计成交 {o['filled']:g} 股，挂单中 {o['working']:g} 股")
-            if u["left"] is not None:
+            if u.get("conflict"):
+                text += f"；{u['conflict']}：先看券商成交，更新记录前不给数量"
+            elif u["left"] is not None:
                 text += (f"；还有 {u['left']:g} 股没有挂单" if u["left"] else "；余量都已挂单，核对成交，不要重复下单" if u["working"]
                          else "；已报成交，Scout 还没记录，请补录卖出")
         elif it["key"].startswith("sell:"):
@@ -164,11 +188,11 @@ def add_note(key: str, filled: float, working: float, evidence: str, settled: bo
         base = prev["remaining"] if prev and prev.get("remaining") is not None else rem    # shares before any fill
         if base is not None and filled + working > base + 1e-9:
             raise SystemExit(f"成交加挂单 {filled + working:g} 股，超过应处理的 {base:g} 股：先核对是否重复下单")
-        if settled and not key.startswith("reconcile:"):
-            raise SystemExit("只有「过滤恢复后的核对」能手工结清；卖出和买回以 Scout 持仓记录为准")
+        if settled and (working or key.startswith(("sell:", "filter:")) or key.startswith("restore:") and not it.get("review")):
+            raise SystemExit("不能结清：还有挂单，或 Scout 还没有这笔成交（先补录；卖出以 Scout 持仓记录为准）")
         append({"op": "note", "key": key, "filled": filled, "working": working, "evidence": evidence.strip(), "remaining": base})
         if settled:
-            append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}"})
+            append({"op": "closed", "key": key, "why": f"已核对：{evidence.strip()}", "settled": True})
 
 
 # ── reading Scout ──
@@ -244,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--filled", type=float, required=True, help="cumulative shares filled")
     n.add_argument("--working", type=float, required=True, help="shares in working orders now (0 after a cancel)")
     n.add_argument("--evidence", required=True)
-    n.add_argument("--settled", action="store_true", help="close a reconcile item after checking")
+    n.add_argument("--settled", action="store_true", help="close a reconcile or partly recorded restore item after checking")
     a = ap.parse_args(argv)
     if a.cmd == "last":
         return show_last()

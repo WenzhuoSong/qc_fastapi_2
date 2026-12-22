@@ -98,6 +98,32 @@ class DueTests(Journal):
         self.assertEqual(len(left), 1)
         self.assertIn("仍需核对", due.lines(left)[0])
 
+    def test_a_partial_restore_stays_open_until_the_target(self):
+        key = "restore:2026-12-21"
+        row = {"key": key, "text": "恢复", "remaining": None}
+        due.merge(snap(rows=[row], since="2026-12-21"))
+        due.add_note(key, 1, 0, "用户：成交 1 股")
+        with self.assertRaises(SystemExit):
+            due.add_note(key, 1, 0, "Scout 还没有核心仓", settled=True)
+        part = snap([holding(13, "SPY", True, 1.0, last_close=100.0)], since="2026-12-21")
+        for _ in range(2):
+            self.assertEqual([x["key"] for x in due.merge(part)], [key])
+        same_day = {**part, "due": [{"key": "reconcile:2026-12-21", "text": "核对", "remaining": None}]}
+        self.assertEqual([x["key"] for x in due.merge(same_day)], [key])                         # one item, not two
+        full = snap([holding(13, "SPY", True, 75.0, last_close=100.0)], since="2026-12-21")
+        due.add_note(key, 70, 5, "用户：还挂 5 股")
+        self.assertEqual(len(due.merge(full)), 1)
+        due.add_note(key, 75, 0, "用户：全部成交")
+        self.assertEqual(due.merge(full), [])
+
+    def test_a_settled_check_does_not_come_back_on_the_same_facts(self):
+        s = snap([holding(13, "SPY", True)], [{"key": "reconcile:2026-12-21", "text": "核对", "remaining": None}])
+        due.merge(s)
+        due.add_note("reconcile:2026-12-21", 0, 0, "用户：已核对", settled=True)
+        n = len(due.events())
+        self.assertEqual(due.merge(s), [])
+        self.assertEqual(len(due.events()), n)
+
     def test_core_sale_closes_when_the_filter_recovers(self):
         core = holding(13, "SPY", True)
         due.merge(snap([core], [sale(13, "SPY")], off=True))
@@ -138,6 +164,38 @@ class RunTests(Journal):
         self.assertEqual(again["action"], "done")
         self.assertIn("只复查待办", again["say"])
         self.assertEqual(runs.outcome("A", "2026-12-22"), "按时")
+
+    def test_a_crash_before_the_open_never_silences_the_due_check(self):
+        a = runs.start("A", self.T)
+        b = runs.start("A", ny(2026, 12, 22, 9, 22))
+        self.assertEqual(b["action"], "busy")
+        self.assertIn("核对待办", b["say"])
+        c = runs.start("A", ny(2026, 12, 22, 9, 26))
+        self.assertEqual(c["action"], "resume")
+        with self.assertRaises(SystemExit):                      # the first run was taken over
+            runs.mark("A", a["token"], "due", at=ny(2026, 12, 22, 9, 27))
+
+    def test_a_live_run_keeps_its_place_and_late_is_not_open(self):
+        a = runs.start("A", self.T)
+        runs.mark("A", a["token"], "beat", at=ny(2026, 12, 22, 9, 20))
+        self.assertEqual(runs.start("A", ny(2026, 12, 22, 9, 35))["action"], "busy")
+        d = ny(2026, 12, 23, 9, 22)
+        self.assertIn("还没开盘", runs.start("A", d)["say"])
+
+    def test_done_is_bound_to_the_session_the_token_and_the_checks(self):
+        a = runs.start("A", self.T)
+        runs.mark("A", a["token"], "due", at=self.T)
+        wrong, note = self.j / "2025-01-03-preopen.md", self.j / "2026-12-22-preopen.md"
+        for x in (wrong, note):
+            x.write_text("unrelated")
+        names = runs.blocking_failures("A", note)
+        with self.assertRaises(SystemExit):
+            runs.mark("A", a["token"], "done", wrong, undone="；".join(f"{n}：x" for n in names), at=self.T)
+        with self.assertRaises(SystemExit):                      # data time, memory and sources are never excused
+            runs.mark("A", a["token"], "done", note, undone="；".join(f"{n}：x" for n in names), at=self.T)
+        with mock.patch.object(runs, "blocking_failures", return_value=[]):
+            runs.mark("A", a["token"], "done", note, at=ny(2026, 12, 22, 11, 5))
+        self.assertEqual(runs.outcome("A", "2026-12-22"), "开盘后完成")
 
     def test_half_written_note_is_resumed(self):
         a = runs.start("A", self.T)
@@ -269,9 +327,17 @@ class StopTests(unittest.TestCase):
 
 class QuantityTests(Journal):
     ON = {"known": True, "off": False}
+    AT = ny(2026, 12, 22, 9, 6)
+    KEY = "restore:2026-12-21"
 
-    def q(self, s=None, mine=None, **kw):
-        return spy.restore(mine or self.ON, s or snap(), **{"net_value": 10000.0, "cash": 10000.0, "working": 0, "price": 100.0, **kw})
+    def item(self, filled=0, working=0, at=None, **kw):
+        return {"key": self.KEY, "order": {"filled": filled, "working": working, "ts": (at or ny(2026, 12, 22, 9, 5)).isoformat()}, **kw}
+
+    def q(self, s=None, mine=None, item=None, **kw):
+        w = kw.get("working", 0)
+        return spy.restore(mine or self.ON, s or snap(since="2026-12-21"),
+                           item=item or self.item(working=w if isinstance(w, int) else 0),
+                           **{"net_value": 10000.0, "cash": 10000.0, "working": 0, "price": 100.0, "verdict": "一致", "at": self.AT, **kw})
 
     def test_restore_is_bounded_by_the_gap_the_cash_and_working_orders(self):
         self.assertEqual((self.q()["shares"], self.q()["limit"]), (75, "目标缺口"))
@@ -280,21 +346,70 @@ class QuantityTests(Journal):
         self.assertEqual(self.q(working=30, cash_net_of_orders=False, cash=7500)["shares"], 45)
 
     def test_restore_refuses_unknown_inputs(self):
+        off = snap(off=True, since="2026-12-21")
         for kw in ({"cash": None}, {"net_value": None}, {"working": None}, {"working": 5}, {"price": None}, {"cash": float("nan")},
-                   {"mine": {"known": False}}, {"mine": {"known": True, "off": True}}, {"s": snap(off=True)}):
+                   {"mine": {"known": False}}, {"mine": {"known": True, "off": True}}, {"s": off}, {"verdict": "待核"},
+                   {"verdict": "不一致"}, {"item": {"key": self.KEY, "order": None}}, {"item": self.item(working=3)},
+                   {"item": self.item(at=ny(2026, 12, 21, 20, 0))}, {"s": snap(since="2026-04-30")}):
             with self.subTest(kw=kw):
                 self.assertIsNone(self.q(**kw)["shares"])
 
-    def test_drift_never_triggers_a_purchase_but_a_part_filled_restore_continues(self):
-        core = [holding(13, "SPY", True, 20.0)]
-        self.assertIn("漂移", self.q(snap(core))["why"])
-        self.assertEqual(self.q(snap(core, since="2026-12-21"))["shares"], 55)
+    def test_no_recovery_event_means_no_quantity(self):
+        r = spy.restore(self.ON, snap(), net_value=10000.0, cash=10000.0, working=0, price=100.0, verdict="一致", item=None, at=self.AT)
+        self.assertIsNone(r["shares"])
+        self.assertIn("没有未结的过滤恢复", r["why"])
 
-    def test_sell_deducts_working_orders_and_needs_a_due_item(self):
+    def test_restore_counts_a_fill_once_before_and_after_scout_records_it(self):
+        core = [holding(13, "SPY", True, 20.0)]
+        self.assertEqual(self.q(item=self.item(20))["shares"], 55)
+        self.assertEqual(self.q(snap(core, since="2026-12-21"), item=self.item(20))["shares"], 55)
+        self.assertIsNone(self.q(snap(core, since="2026-12-21"), item=self.item(5))["shares"])
+
+    def test_pending_recheck_prints_no_quantity(self):
+        import contextlib
+        s = snap(since="2026-12-21")
+        s["due"] = [{"key": self.KEY, "text": "恢复", "remaining": None}]
+        due.merge(s)
+        due.add_note(self.KEY, 0, 0, "用户：空仓无挂单")
+        r = {"mine": {**self.ON, "next": {"latest": 100.0}}, "compare": {"verdict": "待核", "why": ["分红缺失"]}, "satellites": []}
+        out = io.StringIO()
+        with mock.patch.object(due, "latest", return_value=("x", s)), mock.patch.object(spy, "completed", return_value=date(2026, 12, 21)), \
+                mock.patch.object(spy, "check", return_value=r), mock.patch.object(spy, "render", return_value=[]), contextlib.redirect_stdout(out):
+            (self.j / "data").mkdir()
+            self.assertEqual(spy.main(["restore", "--net-value", "10000", "--cash", "10000", "--working", "0"]), 2)
+        self.assertIn('"shares": null', out.getvalue())
+        self.assertNotIn("75", out.getvalue())
+
+    def test_sell_and_the_due_ledger_give_the_same_number(self):
+        """Audit 2026-12-22: 10 due, 4 filled, 2 working and Scout not yet updated gave 4 in one tool and 8 in the other."""
+        key, s = "sell:15:2026-12-21", snap([holding()], [sale()])
+        due.merge(s)
+        self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=self.AT)["shares"])              # broker state unknown
+        due.add_note(key, 4, 2, "用户：成交 4，挂 2")
+        for _ in range(2):
+            items = due.open_items()
+            self.assertEqual((due.uncovered(items[0])["left"], spy.sell(s, "DE", items, at=self.AT)["shares"]), (4, 4))
+            s = snap([holding(remaining=6.0)], [sale(remaining=6.0)])                            # then Scout records it
+            due.merge(s)
+        for bad in (-1, float("nan"), 5):
+            self.assertIsNone(spy.sell(s, "DE", due.open_items(), bad, at=self.AT)["shares"])
+        self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=ny(2026, 12, 22, 9, 31))["shares"])   # the open came since
+        self.assertIsNone(spy.sell(snap([holding()]), "DE", [], at=self.AT)["shares"])
+
+    def test_all_filled_but_not_recorded_leaves_nothing_to_sell(self):
         s = snap([holding()], [sale()])
-        self.assertEqual(spy.sell(s, "DE", 4)["shares"], 6)
-        self.assertEqual(spy.sell(s, "DE", 12)["shares"], 0)
-        self.assertIsNone(spy.sell(snap([holding()]), "DE", 0)["shares"])
+        due.merge(s)
+        due.add_note("sell:15:2026-12-21", 10, 0, "用户：全部成交")
+        self.assertEqual(spy.sell(s, "DE", due.open_items(), at=self.AT)["shares"], 0)
+
+    def test_scout_record_that_contradicts_the_note_gives_no_number(self):
+        due.merge(snap([holding()], [sale()]))
+        due.add_note("sell:15:2026-12-21", 1, 0, "用户：成交 1")
+        s = snap([holding(remaining=5.0)], [sale(remaining=5.0)])
+        due.merge(s)
+        self.assertIsNone(due.uncovered(due.open_items()[0])["left"])
+        self.assertIsNone(spy.sell(s, "DE", due.open_items(), at=self.AT)["shares"])
+        self.assertIn("对不上", due.lines(due.open_items())[0])
 
     def test_scouts_reminder_carries_the_order_type_and_an_estimate(self):
         mf = {"off": False, "since": "2026-12-31", "month_end": "2026-12-31", "close": 730.0}
@@ -325,6 +440,10 @@ class QuoteTests(unittest.TestCase):
         self.assertIn("过时", self.r(at=noon, when=noon - timedelta(minutes=45)))
         self.assertNotIn("最新", self.r(when=ny(2026, 12, 22, 9, 30)))
         self.assertNotIn("最新", self.r(last=float("nan")))
+
+    def test_last_nights_print_is_not_a_pre_market_quote(self):
+        self.assertIn("没有当前报价", self.r(when=ny(2026, 12, 21, 19, 55))["过时"])
+        self.assertNotIn("过时", self.r())
 
     def test_futures_in_the_roll_window_give_no_move(self):
         r = self.r("ES=F")
@@ -357,6 +476,19 @@ class ExposureTests(unittest.TestCase):
         b = risk.exposure(s, None, {"asof": "2026-12-21", "values": {"DE": 500.0, "NVDA": 1.0}})
         self.assertEqual((b["B0 与 Scout 重复的个股"], b["个股"][0]["SPY 内"], b["个股"][0]["已知合计"]), (["DE"], None, 1400.0))
 
+    def test_b0_enters_the_stress_and_a_stale_file_does_not(self):
+        s = snap([holding(13, "SPY", True, 1.0, last_close=100.0), holding(remaining=1.0, last_close=100.0)])
+        b0 = {"asof": "2026-12-21", "values": {"DE": 500.0, "SPY": 5000.0, "XYZ": 4000.0}}
+        r = risk.exposure(s, {"DE": 0.01, "XYZ": 0.05}, b0)
+        both = next(c for c in r["压力情景"] if c["范围"] == "Scout + B0")
+        self.assertAlmostEqual(both["损失"], 30 + 500 + 900)
+        self.assertIsNone(both["占账户"])
+        xyz = next(n for n in r["个股"] if n["代码"] == "XYZ")
+        self.assertAlmostEqual(xyz["已知合计"], 4000 + 5100 * .05)
+        old = risk.exposure(s, None, {**b0, "asof": "2025-01-01"})
+        self.assertEqual({c["范围"] for c in old["压力情景"]}, {"只含 Scout"})
+        self.assertIn("没有计入", old["B0 覆盖"])
+
     def test_a_missing_price_gives_no_total_case(self):
         r = risk.exposure(snap([holding(last_close=None)]), None, None)
         self.assertEqual((r["缺价"], r["压力情景"], r["卫星剩余额度"]), (["DE"], [], None))
@@ -374,10 +506,11 @@ class PartsTests(unittest.TestCase):
             "equipment_net_income": f([400, 500, 600], "equipment income"), "finance_net_income": f([90], "finance income"),
             "finance_equity": f([1000, 800], "finance equity"), "equipment_debt": f([900], "equipment borrowings"),
             "equipment_cash": f([300], "equipment cash"), "due_from_finance": f([100], "receivables from finance"),
-            "diluted_shares": f([100], "diluted average shares")}}
+            "diluted_shares": f([100], "diluted average shares"),
+            "shares_outstanding": f([100000000], "cover page shares outstanding")}}
 
     def page(self, s):
-        return " | ".join(v["quote"] for v in s["figures"].values())
+        return "Year ended November 1, 2026 (in millions) | " + " | ".join(v["quote"] for v in s["figures"].values())
 
     def test_works_backwards_from_the_market_value(self):
         s = self.spec()
@@ -396,12 +529,58 @@ class PartsTests(unittest.TestCase):
         s["figures"]["finance_equity"]["values"] = [1100, 800]
         self.assertIn("不在引文里", parts.validate(s, page, self.TODAY)[0])
         s = self.spec()
+        s["figures"]["finance_net_income"] = {"values": [90], "quote": "finance loss for the consolidated statement line (90)"}
+        self.assertIn("正负号", " ".join(parts.validate(s, page + s["figures"]["finance_net_income"]["quote"], self.TODAY)))
+        s = self.spec()
+        s["figures"]["equipment_net_income"]["values"] = [600, 500, 400]
+        self.assertIn("年份顺序", " ".join(parts.validate(s, page, self.TODAY)))
+        self.assertIn("单位", " ".join(parts.validate(self.spec(), page.replace("in millions", ""), self.TODAY)))
+        s = self.spec()
         s["figures"]["equipment_net_income"]["values"] = [400]                         # one year of a cyclical
         self.assertTrue(parts.validate(s, page, self.TODAY))
         s = self.spec()
         self.assertIn("找不到", parts.validate(s, page.replace("equipment borrowings", "x").replace("900", "9"), self.TODAY)[0])
         s["figures"]["equipment_debt"].update(values=[900], parts=[[500, 300]])
         self.assertIn("加总", " ".join(parts.validate(s, page, self.TODAY)))
+
+
+class ScreenBranchTests(unittest.IsolatedAsyncioTestCase):
+    """SMCI (low base) and ULTA (periods) as their own forced cases: the live rows left earlier through other checks."""
+
+    async def screen(self, change):
+        from scout import market_filter as mf
+        from scout.jobs import implied_screen
+        end = date(2026, 12, 21)
+        dates = [end - timedelta(days=91 * i) for i in reversed(range(24))]
+        data = [dict(ticker="ABC", metric=k, period_end=d, period_start=d - timedelta(days=90) if k != "equity" else None,
+                     value=x * 1.01 ** i) for i, d in enumerate(dates)
+                for k, x in (("net_income", 5), ("revenue", 100), ("operating_cash_flow", 30), ("equity", 100))]
+        change(data, dates)
+        rows = [[dict(ticker="ABC")], data, [dict(ticker="ABC", date=end, close=100)], [dict(ticker="ABC", sector="Tech")],
+                [dict(ticker="ABC", asof=end, payload=dict(sharesOutstanding=5, marketCap=500))]]
+        with mock.patch.object(mf, "completed", return_value=end), mock.patch("scout.db.fetch_all", side_effect=rows), \
+                mock.patch.object(Path, "mkdir"), mock.patch.object(Path, "write_text") as write, mock.patch("builtins.print"):
+            await implied_screen.main(.09)
+        return json.loads(write.call_args.args[0])["excluded"].get("ABC")
+
+    async def test_low_base_with_good_cash_conversion_is_still_excluded(self):
+        def spike(data, dates):
+            for r in data:
+                if r["metric"] == "net_income" and r["period_end"] in dates[-4:]:
+                    r["value"] *= 2
+        self.assertEqual(await self.screen(spike), "profit_spike_or_nonpositive_prior_profit")
+        self.assertIsNone(await self.screen(lambda data, dates: None))
+
+    async def test_revenue_and_profit_from_different_quarters_are_excluded(self):
+        def shift(data, dates):
+            data[:] = [r for r in data if not (r["metric"] == "revenue" and r["period_end"] == dates[-1])]
+        self.assertEqual(await self.screen(shift), "latest_quarters_misaligned")
+
+    def test_valuation_periods(self):
+        from scout.jobs.valuation import periods_match
+        self.assertTrue(periods_match("2026-10-31", "2026-10-31", "2026-12-21"))
+        for bad in (("2026-10-31", "2026-07-31"), (None, "2026-10-31"), ("2026-01-31", "2026-01-31")):
+            self.assertFalse(periods_match(*bad, "2026-12-21"))
 
 
 class SourceMatchTests(unittest.TestCase):

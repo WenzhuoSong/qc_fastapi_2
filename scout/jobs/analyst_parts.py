@@ -12,7 +12,8 @@ opens the page and looks for each quote itself; one figure that cannot be confir
 {"ticker": "DE", "fiscal_end": "2026-11-01", "url": "https://www.sec.gov/…",
  "figures": {"equipment_net_income": {"values": [3975, 4137, 6404], "quote": "…"}, "finance_net_income": {…},
              "finance_equity": {"values": [7077, 7069], "quote": "…"}, "equipment_debt": {…}, "equipment_cash": {…},
-             "due_from_finance": {…}, "diluted_shares": {"values": [271.0], "quote": "…"}}}
+             "due_from_finance": {…}, "diluted_shares": {"values": [271.0], "quote": "…"},
+             "shares_outstanding": {"values": [269615382], "quote": "… cover page, single shares …"}}}
 Values run from the latest year back. Equipment profit needs at least three years; a cyclical's single year is not a
 basis.
 """
@@ -30,7 +31,8 @@ from pathlib import Path
 from scout.jobs import analyst_record as rec
 
 NEED = {"equipment_net_income": 3, "finance_net_income": 1, "finance_equity": 2, "equipment_debt": 1, "equipment_cash": 1,
-        "due_from_finance": 1, "diluted_shares": 1}
+        "due_from_finance": 1, "diluted_shares": 1, "shares_outstanding": 1}
+POSITIVE = {"equipment_debt", "equipment_cash", "diluted_shares", "shares_outstanding"}
 BOOK_RANGE = (0.8, 1.0, 1.2, 1.5)     # a sensitivity, fixed here; not an estimate of the right multiple
 MAX_AGE = 400
 
@@ -44,6 +46,11 @@ def validate(d: dict, page: str | None, today: date) -> list[str]:
     age = (today - date.fromisoformat(d["fiscal_end"])).days
     if not 0 <= age <= MAX_AGE:
         bad.append(f"财年末 {d['fiscal_end']} 距今 {age} 天，不是最近一份年报")
+    end = date.fromisoformat(d["fiscal_end"])
+    if f"{end:%B} {end.day}, {end.year}" not in re.sub(r"\s+", " ", page):
+        bad.append(f"申报页面里没有财年末 {d['fiscal_end']}")
+    if "in millions" not in page.lower():
+        bad.append("申报页面没有写明单位是百万美元")
     for k, n in NEED.items():
         f = d["figures"].get(k)
         if not f:
@@ -53,25 +60,46 @@ def validate(d: dict, page: str | None, today: date) -> list[str]:
         if len(vals) < n or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
             bad.append(f"{k} 至少要 {n} 个有效数字")
             continue
-        quoted = [abs(float(x.replace(",", ""))) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", f.get("quote", ""))]
+        # (7,077) is a negative number in a filing; the sign is part of the figure
+        quoted = [float(x.replace(",", "")) * (-1 if neg else 1)
+                  for neg, x in re.findall(r"(\(?)\s*(\d[\d,]*(?:\.\d+)?)", f.get("quote", ""))]
+        if k in POSITIVE and any(v < 0 for v in vals):
+            bad.append(f"{k} 不应为负")
+            continue
         # shown values may be sums of quoted lines only when the parts are given
         parts = f.get("parts")
         if parts:
             if any(abs(sum(p) - v) > 1e-6 for p, v in zip(parts, vals)) or len(parts) != len(vals):
                 bad.append(f"{k} 的分项加总不等于所填数字")
-            need = [abs(x) for p in parts for x in p]
+            need = [x for p in parts for x in p]
         else:
-            need = [abs(v) for v in vals]
+            need = list(vals)
         if any(not any(abs(q - v) < 1e-6 for q in quoted) for v in need):
-            bad.append(f"{k} 的数字不在引文里")
+            bad.append(f"{k} 的数字（含正负号）不在引文里")
+        elif not parts and not in_order(vals, quoted):
+            bad.append(f"{k} 的年份顺序与引文不同（应从最近年起）")
         elif status_of(f["quote"], page)[0] != "verified":
             bad.append(f"{k} 的引文在申报页面里找不到")
     return bad
 
 
+def in_order(vals: list, quoted: list) -> bool:
+    i = 0
+    for v in vals:
+        while i < len(quoted) and abs(quoted[i] - v) >= 1e-6:
+            i += 1
+        if i == len(quoted):
+            return False
+        i += 1
+    return True
+
+
 def compute(d: dict, price: float) -> dict:
     f = {k: v["values"] for k, v in d["figures"].items()}
-    cap = price * f["diluted_shares"][0]
+    count = f["shares_outstanding"][0] / 1e6         # the cover page counts single shares
+    if not 0.8 <= count / f["diluted_shares"][0] <= 1.1:
+        raise SystemExit("不计算：封面流通股数与稀释股数相差过大，查单位、拆股和股份类别")
+    cap = price * count
     eq, latest = f["equipment_net_income"], f["equipment_net_income"][0]
     mean = sum(eq) / len(eq)
     net_debt = f["equipment_debt"][0] - f["equipment_cash"][0] - f["due_from_finance"][0]
@@ -80,11 +108,12 @@ def compute(d: dict, price: float) -> dict:
         left = cap - pb * f["finance_equity"][0]
         rows.append({"金融子公司市净率": pb, "金融子公司价值": pb * f["finance_equity"][0], "设备业务隐含股权价值": left,
                      "÷ 最近一年利润": left / latest if latest > 0 else None, f"÷ {len(eq)} 年平均利润": left / mean if mean > 0 else None})
-    return {"ticker": d["ticker"], "财年末": d["fiscal_end"], "价格": price, "市值（百万）": cap,
+    return {"ticker": d["ticker"], "财年末": d["fiscal_end"], "价格": price, "流通股数（百万，年报封面）": count, "市值（百万）": cap,
+            "按稀释股数的市值（百万，敏感性）": price * f["diluted_shares"][0],
             "金融子公司 ROE": f["finance_net_income"][0] / (sum(f["finance_equity"][:2]) / 2),
             "设备业务利润（最近年起）": eq, "设备业务净负债（扣除金融子公司欠款）": net_debt, "隐含倍数": rows,
             "说明": "反推，不是目标价：市净率是固定的敏感性范围；倍数是设备业务股权价值 ÷ 归母净利润，已含其净负债的影响；"
-                  "平均利润只是已报告年份的平均，不等于周期中值；稀释股数是年报的全年加权数，不是今天的股数"}
+                  "平均利润只是已报告年份的平均，不等于周期中值；股数是年报封面日期的流通股数，之后的回购或增发不在内；数字属于哪个分部由人对照年报栏目确认"}
 
 
 def main(argv: list[str] | None = None) -> int:

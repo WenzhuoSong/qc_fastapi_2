@@ -15,12 +15,14 @@ import json
 import math
 import re
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from scout.jobs import analyst_record as rec
+from scout.levels import is_core
 
 SHOCKS = {"核心 −10%，卫星 −20%": (0.10, 0.20), "核心 −20%，卫星 −35%": (0.20, 0.35)}
+B0_MAX_AGE = 4                 # calendar days: a weekend, not a stale file
 GAP = 0.25                     # a single satellite opening this much lower, past its stop
 SPY_LIKE = {"SPY", "VOO", "IVV", "SPLG"}    # the same index: State Street's SPY weights stand for all four
 
@@ -67,31 +69,43 @@ def exposure(snap: dict, weights: dict[str, float] | None, b0: dict | None) -> d
     core = sum(d["value"] for d in direct.values() if d["core"])
     sat = sum(d["value"] for d in direct.values() if not d["core"])
     through = sum(d["value"] for t, d in direct.items() if t in SPY_LIKE)
+    stale = None
+    if b0:
+        gap = (date.fromisoformat(snap["session"]) - date.fromisoformat(b0["asof"])).days
+        if not -1 <= gap <= B0_MAX_AGE:
+            stale, b0 = f"B0 文件日期 {b0['asof']} 与 Scout 收盘 {snap['session']} 不同期，没有计入", None
+    held = b0["values"] if b0 else {}
+    through += sum(v for t, v in held.items() if t in SPY_LIKE)
     names = []
-    for t, d in direct.items():
-        if d["core"]:
-            continue
+    for t in [*(t for t, d in direct.items() if not d["core"]), *(t for t in held if t not in direct and not is_core(t))]:
+        d = direct.get(t, {"value": 0.0, "sector": None})
         inside = through * weights.get(t, 0.0) if weights else None
-        b = b0["values"].get(t, 0.0) if b0 else None
+        b = held.get(t, 0.0) if b0 else None
         names.append({"代码": t, "板块": d["sector"], "直接持有": d["value"], "SPY 内": inside, "B0": b,
                       "已知合计": d["value"] + (inside or 0) + (b or 0)})
     cap = snap["settings"].get("satellite_max_pct")
     out = {"账户（用户设置的规模）": account, "核心": core, "卫星": sat, "缺价": missing, "个股": names,
            "卫星剩余额度": account * cap - sat if account and cap is not None and not missing else None,
-           "B0 覆盖": f"{b0['asof']}，{len(b0['values'])} 只" if b0 else "未提供：以下都不含 B0，不能当作全部资产"}
+           "B0 覆盖": f"{b0['asof']}，{len(b0['values'])} 只" if b0 else stale or "未提供：以下都不含 B0，不能当作全部资产"}
     if b0:
-        out["B0 与 Scout 重复的个股"] = sorted(set(b0["values"]) & {n["代码"] for n in names})
+        out["B0 与 Scout 重复的个股"] = sorted(set(b0["values"]) & {t for t, d in direct.items() if not d["core"]})
         out["B0 总额"] = sum(b0["values"].values())
     cases = []
     for label, (c, s) in SHOCKS.items():
         loss = core * c + sat * s
-        cases.append({"情景": label, "损失": loss, "占账户": loss / account if account else None, "最大来源": "核心" if core * c >= sat * s else "卫星"})
+        cases.append({"范围": "只含 Scout", "情景": label, "损失": loss, "占账户": loss / account if account else None,
+                      "最大来源": "核心" if core * c >= sat * s else "卫星"})
+        if b0:                                       # no share of net value: B0's own is not known here
+            wide = sum(v * (c if is_core(t) else s) for t, v in held.items())
+            cases.append({"范围": "Scout + B0", "情景": label, "损失": loss + wide, "其中 B0": wide, "占账户": None})
     for n in names:
-        loss = n["直接持有"] * GAP
-        cases.append({"情景": f"{n['代码']} 开盘跳空 −{GAP:.0%}，越过止损", "损失": loss, "占账户": loss / account if account else None,
+        loss = (n["直接持有"] + (n["B0"] or 0)) * GAP
+        cases.append({"范围": "Scout + B0" if b0 else "只含 Scout", "情景": f"{n['代码']} 开盘跳空 −{GAP:.0%}，越过止损", "损失": loss, "占账户": loss / account if account and not b0 else None,
                       "最大来源": n["代码"]})
     out["压力情景"] = cases if not missing else []
     out["说明"] = "情景幅度是固定示例，不是规则或预测；没有假设止损按价成交" + ("；有持仓缺价，不给组合情景" if missing else "")
+    if held:
+        out["说明"] += "；B0 按文件市值，除标普 500 ETF 外的 ETF 没有穿透，现金和挂单没有计入，缺 B0 净值所以不给合并占比"
     return out
 
 

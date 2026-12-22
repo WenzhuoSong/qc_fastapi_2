@@ -77,6 +77,11 @@ def split_factor(splits: pd.Series, when: pd.Timestamp) -> float:
     return float(np.prod(later)) if len(later) else 1.0
 
 
+def periods_match(rev_end, ni_end, asof) -> bool:
+    """TTM revenue and profit end on the same day, at most 150 days ago; otherwise no current multiple."""
+    return bool(rev_end) and rev_end == ni_end and 0 <= (pd.Timestamp(asof) - pd.Timestamp(rev_end)).days <= 150
+
+
 def verify_shares(cover, splits, asof, snapshot):
     """Latest filed cover count, moved to quote basis. Reject conflicting classes and stale counts."""
     rows = [e for e in cover if e.get("end") and e.get("filed") and e["end"] <= e["filed"] <= asof]
@@ -454,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     asof = datetime.now(MARKET_TZ).date().isoformat()
     own = snapshot(yf, t)
     shares_now, audit = verify_shares(cover, splits, asof, own)
-    if not rev_end or rev_end != ni_end or not 0 <= (pd.Timestamp(asof) - pd.Timestamp(rev_end)).days <= 150:
+    if not periods_match(rev_end, ni_end, asof):
         shares_now = None
         audit += "。TTM 过期或错期，暂停当前估值"
     audit += f"。TTM 收入 {rev_end}，净利 {ni_end}。"

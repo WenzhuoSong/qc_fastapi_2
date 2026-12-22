@@ -2,7 +2,7 @@
 
     .venv/bin/python -m scout.jobs.analyst_spy check                                  # after a fresh analyst_due
     .venv/bin/python -m scout.jobs.analyst_spy restore --net-value 15400 --cash 11600 --working 0
-    .venv/bin/python -m scout.jobs.analyst_spy sell SPY --working 0
+    .venv/bin/python -m scout.jobs.analyst_spy sell SPY                               # after analyst_due note
 
 `check` never reads Scout's prices or its filter code. Prices: Yahoo's unadjusted closes (rounded to the cent) and
 distributions, from which the total-return series is built here. Second source: the daily NAV State Street publishes
@@ -12,7 +12,8 @@ latest `analyst_due` snapshot; it says 一致 only when they agree, never averag
 Rule (the user's, unchanged): at the last session of a month the close is compared with the mean of the last ten
 month-end closes, itself included; strictly below = risk off, equal or above = normal. Between month ends the line is
 the mean of the previous nine, a warning only. Satellites: a close strictly below 80 % of the highest close since the
-buy → sell all at the next open. Quantities are checks, not orders: whole shares, and refused while an input is unknown.
+buy → sell all at the next open. Quantities are checks, not orders: they start from the due ledger's fills and working
+orders (`analyst_due note`, same day), and are refused while a condition or an input is missing.
 """
 from __future__ import annotations
 
@@ -243,45 +244,89 @@ def satellite(h: dict, closes: dict[date, float], dividends: dict[date, float]) 
 
 # ── quantities ──
 
-def restore(mine: dict, snap: dict, *, net_value, cash, working, price, cash_net_of_orders=None) -> dict:
-    """Whole SPY shares missing under the user's split, bounded by cash. Refuses while an input is unknown."""
+def order_note(item: dict, working, at: datetime) -> tuple[dict | None, str | None]:
+    """The broker facts recorded for a due item, or why they cannot carry a quantity: every quantity starts from the
+    one ledger, never from a second count typed next to it."""
+    o = item.get("order")
+    how = f"先用 analyst_due note --key {item['key']} 记下券商显示的累计成交和挂单"
+    if not o:
+        return None, "成交和挂单未知：" + how
+    if working is not None and (not math.isfinite(working) or working < 0 or abs(working - o["working"]) > 1e-9):
+        return None, f"挂单数 {working:g} 与台账的 {o['working']:g} 不同或无效：" + how
+    noted = datetime.fromisoformat(o["ts"]).astimezone(rec.NY)
+    opening = datetime.combine(at.date(), time(9, 30), rec.NY)
+    if noted.date() != at.date() or (o["working"] and noted < opening <= at):
+        return None, f"券商记录停在 {noted:%m-%d %H:%M} 纽约，之后可能已成交：" + how
+    return o, None
+
+
+def restore(mine: dict, snap: dict, *, net_value, cash, working, price, verdict, item, cash_net_of_orders=None,
+            at: datetime | None = None) -> dict:
+    """Whole SPY shares still to buy after a filter recovery, bounded by cash. Eligibility first (an open restore item,
+    both computations agreeing, known orders), the number last; None whenever one of them is missing."""
+    if not item:
+        return {"shares": None, "why": "没有未结的过滤恢复事项：仓位漂移或一直正常都不触发买回"}
     if not mine.get("known") or not snap.get("filter"):
         return {"shares": None, "why": "过滤状态未知，不给买回数量"}
     if mine["off"] or snap["filter"]["off"]:
         return {"shares": None, "why": "过滤处于避险或两边不一致，不买回"}
+    if verdict != "一致":
+        return {"shares": None, "why": f"独立复算结果为{verdict}：保留提醒，核清前不给数量"}
     if any(x is None for x in (net_value, cash, working)):
         return {"shares": None, "why": "缺账户净值、可用美元现金或未结买单，只能确认方向"}
     if not all(math.isfinite(x) and x >= 0 for x in (net_value, cash, working)) or not price or price <= 0:
         return {"shares": None, "why": "输入不是有效数字或没有有效报价"}
     if working and cash_net_of_orders is None:
         return {"shares": None, "why": "有未结买单，但不知道可用现金是否已扣除它"}
+    if item["key"] != f"restore:{snap['filter'].get('since')}":
+        return {"shares": None, "why": f"事项 {item['key']} 与 Scout 的恢复日 {snap['filter'].get('since')} 不符"}
+    o, why = order_note(item, working, at or rec.ny_now())
+    if why:
+        return {"shares": None, "why": why}
+    others = [h for h in snap["holdings"] if h["core"] and h["ticker"] != "SPY"]
+    if others:
+        return {"shares": None, "why": "核心仓里有 SPY 以外的 ETF：按市值人工核对，不给数量"}
     core = sum(h["remaining"] for h in snap["holdings"] if h["core"])
-    since = snap["filter"].get("since")
-    fresh = since and rec.ny_now().date() <= next_us_equity_trading_day(date.fromisoformat(str(since))) + timedelta(days=7)
-    if core and not fresh:
-        return {"shares": None, "why": "过滤一直正常且已有核心仓：仓位漂移不触发追买"}
+    if core > o["filled"] + 1e-9:
+        return {"shares": None, "why": f"Scout 已有核心 {core:g} 股，多于台账的累计成交 {o['filled']:g} 股：先更新记录"}
+    core = o["filled"]                                # broker fills count whether or not Scout has them yet
     cap = snap["settings"].get("satellite_max_pct")
     if cap is None:
         return {"shares": None, "why": "Scout 没有卫星上限设置，核心目标未知"}
     target = net_value - max(net_value * cap, snap["settings"].get("satellite_used") or 0)
     gap = max(0.0, target - core * price)
     free = cash if cash_net_of_orders or not working else max(0.0, cash - working * price)
-    by_gap, by_cash = math.floor(gap / price) - working, math.floor(free / price)
+    by_gap, by_cash = math.floor(gap / price - working + 1e-9), math.floor(free / price)
     n = max(0, min(by_gap, by_cash))
     return {"shares": int(n), "target_usd": target, "gap_usd": gap, "by_gap": by_gap, "by_cash": by_cash, "price": price,
             "limit": "现金" if by_cash < by_gap else "目标缺口", "why": "核对估算，按参考价取整股；开盘价会不同"}
 
 
-def sell(snap: dict, ticker: str, working: float) -> dict:
-    """Shares still to be ordered, only when Scout lists a due sale of the ticker."""
-    due = [d for d in snap["due"] if d["key"].startswith("sell:") and d["ticker"] == ticker.upper()]
-    held = sum(h["remaining"] for h in snap["holdings"] if h["ticker"] == ticker.upper())
+def sell(snap: dict, ticker: str, items: list[dict], working: float | None = None, at: datetime | None = None) -> dict:
+    """Shares still to be ordered, from the same ledger arithmetic as the due lines (analyst_due.uncovered)."""
+    from scout.jobs.analyst_due import uncovered
+
+    ticker, at = ticker.upper(), at or rec.ny_now()
+    due = [d for d in snap["due"] if d["key"].startswith("sell:") and d["ticker"] == ticker]
     if not due:
         return {"shares": None, "why": "规则现在不要求卖出"}
+    by_key = {x["key"]: x for x in items}
+    if working is not None and len(due) > 1:
+        return {"shares": None, "why": "这只股票有多笔应卖：逐笔用 analyst_due note 记录，不要传一个合计挂单数"}
+    left = filled = queued = 0.0
+    for d in due:
+        it = by_key.get(d["key"])
+        if not it or it.get("remaining") != d["remaining"]:
+            return {"shares": None, "why": f"台账与快照不一致（{d['key']}）：重跑 analyst_due"}
+        o, why = order_note(it, working, at)
+        if why:
+            return {"shares": None, "why": why}
+        u = uncovered(it)
+        if u["left"] is None:
+            return {"shares": None, "why": u.get("conflict") or "余仓未知"}
+        left, filled, queued = left + u["left"], filled + u["unrecorded"], queued + u["working"]
     n = sum(d["remaining"] for d in due)
-    if working > n:
-        return {"shares": 0, "why": f"在途卖单 {working:g} 股超过应卖的 {n:g} 股：核对是否重复下单"}
-    return {"shares": n - working, "why": f"应卖 {n:g} 股，在途 {working:g} 股；Scout 记录持有 {held:g} 股，以券商为准"}
+    return {"shares": left, "why": f"Scout 余仓 {n:g} 股，减去未入账成交 {filled:g} 股、挂单 {queued:g} 股；以券商为准"}
 
 
 # ── output ──
@@ -328,6 +373,7 @@ def check(snap: dict, at: datetime | None = None) -> dict:
     recent_far = [d for d in far if d >= str(last - timedelta(days=320))]
     if recent_far:
         cmp["why"].append(f"净值与收盘相差超过 1% 的日子：{'、'.join(recent_far[-5:])}")
+        cmp["verdict"] = "待核" if cmp["verdict"] == "一致" else cmp["verdict"]
     sats = []
     for h in snap["holdings"]:
         if h["core"]:
@@ -345,7 +391,8 @@ def check(snap: dict, at: datetime | None = None) -> dict:
             "nav_error": nav_error, "compare": cmp, "satellites": sats, "scout": {k: snap.get(k) for k in ("made", "filter", "bar_next_month_end")},
             "month_ends": [{"date": str(d), "close": closes[d], "total_return": tr[d]} for d in ends],
             "dividends": {str(d): v for d, v in divs.items()},
-            "sources": ["Yahoo 未复权收盘与分红（yfinance）", SSGA + "navhist-us-en-spy.xlsx"]}
+            "sources": ["Yahoo 未复权收盘与分红（yfinance）", SSGA + "navhist-us-en-spy.xlsx"],
+            "limits": "净值不是市场收盘价，只用来查异常；两条序列共用 Yahoo 的分红，分红错了两边会一起错"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -361,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--cash-net-of-orders", choices=["yes", "no"])
     s = sub.add_parser("sell")
     s.add_argument("ticker")
-    s.add_argument("--working", type=float, required=True)
+    s.add_argument("--working", type=float, help="optional cross-check against the ledger")
     a = ap.parse_args(argv)
     got = analyst_due.latest()
     if not got:
@@ -370,15 +417,16 @@ def main(argv: list[str] | None = None) -> int:
     if snap["session"] != str(completed()):
         raise SystemExit(f"最新的 Scout 快照停在 {snap['session']}，应为 {completed()}：先重跑 analyst_due")
     if a.cmd == "sell":
-        print(json.dumps(sell(snap, a.ticker, a.working), ensure_ascii=False))
-        return 0
+        q = sell(snap, a.ticker, analyst_due.open_items(), a.working)
+        print(json.dumps(q, ensure_ascii=False))
+        return 0 if q["shares"] is not None else 2
     r = check(snap)
     if a.cmd == "restore":
-        q = restore(r["mine"], snap, net_value=a.net_value, cash=a.cash, working=a.working,
+        item = next((x for x in analyst_due.open_items() if x["key"].startswith("restore:")), None)
+        q = restore(r["mine"], snap, net_value=a.net_value, cash=a.cash, working=a.working, item=item,
+                    verdict=r["compare"]["verdict"],
                     price=(r["mine"].get("next") or {}).get("latest"),
                     cash_net_of_orders=None if a.cash_net_of_orders is None else a.cash_net_of_orders == "yes")
-        if r["compare"]["verdict"] == "不一致":
-            q = {"shares": None, "why": "独立复算与 Scout 不一致，先核对再给数量"}
         r["restore"] = q
         print(json.dumps(q, ensure_ascii=False))
     out = rec.JOURNAL / "data" / f"spy_{rec.ny_now():%Y-%m-%d_%H%M%S_%f}.json"

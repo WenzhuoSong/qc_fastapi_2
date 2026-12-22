@@ -5,7 +5,7 @@
 Yahoo, one file per call (`journal/data/quotes_<time>.json`, never overwritten): per symbol the last trade with its
 own time and session, the previous regular close with its date (unadjusted), the move and that move in the symbol's
 own daily sigmas (63 sessions, split- and dividend-adjusted), currency, and what is missing. A quote older than
-STALE_MINUTES while the market is open is marked 过时; pre / after-hours prices are never presented as a close.
+STALE_MINUTES while the market is open (an hour before the open) is marked 过时; pre / after-hours prices are never presented as a close.
 IBKR prices the analyst reads by hand can be added with `--manual 'SYM=price@HH:MM'` and keep that label.
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ from scout.jobs import analyst_record as rec
 from scout.market_calendar import is_us_equity_trading_day, previous_us_equity_trading_day, us_equity_early_close
 
 STALE_MINUTES = 20
+PRE_STALE_MINUTES = 60      # thin trading before the open, but last night's print is not a pre-market price
 SIGMA_DAYS = 63
 EQUITY_FUTURES = {"ES=F", "NQ=F", "RTY=F", "YM=F", "MES=F", "MNQ=F"}
 
@@ -55,8 +56,9 @@ def row(symbol: str, last: float | None, last_at: datetime | None, closes: dict[
     ny = last_at.astimezone(rec.NY)
     out.update({"最新": round(last, 4), "报价时间纽约": ny.isoformat(timespec="minutes"), "时段": session_at(ny)})
     age = (at - last_at).total_seconds() / 60
-    if session_at(at) == "盘中" and age > STALE_MINUTES:
-        out["过时"] = f"{age:.0f} 分钟前"
+    now = session_at(at)
+    if now == "盘中" and age > STALE_MINUTES or now == "盘前" and age > PRE_STALE_MINUTES:
+        out["过时"] = f"{age:.0f} 分钟前，只作参考，没有当前报价"
     us = not re.search(r"=F$|=X$|^\^(?:N225|HSI|GDAXI|STOXX)", symbol)
     future = symbol.endswith("=F")
     trade_day = ny.date() + timedelta(days=1) if future and ny.time() >= time(17) else ny.date()   # the evening belongs to the next session

@@ -49,8 +49,8 @@ def label(task: str, d: date, ok: bool) -> tuple[str, bool]:
     if not owed(task, d):
         return ("✅" if ok else "—"), False
     how = analyst_runs.outcome(task[0], d.isoformat())
-    if how == "补跑":
-        return "🕘 补跑", False
+    if how in ("补跑", "部分完成", "开盘后完成"):
+        return f"🕘 {how}", False
     if how in ("失败", "中断"):
         return f"❌ {how}", True
     return ("✅", False) if ok or how == "按时" else ("❌", True)
